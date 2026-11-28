@@ -66,6 +66,14 @@ describe('resolveTools', () => {
       expect(disallowed).toContain(`Write(${g})`);
     }
   });
+  it('denies credential and agent-config files under HOME for every role (I3)', () => {
+    const home = ['~/.ssh/**', '~/.aws/**', '~/.config/gh/**', '~/.gnupg/**', '~/.netrc', '~/.docker/config.json',
+      '~/.kube/**', '~/.claude/**', '~/.codex/**', '~/.npmrc', '~/.git-credentials', '~/.config/git/credentials'];
+    for (const role of ['architect', 'dev-backend'] as const) {
+      const { disallowed } = resolveTools(loadAgents(FIX).get(role)!, rcp);
+      for (const g of home) for (const t of ['Read', 'Edit', 'Write']) expect(disallowed).toContain(`${t}(${g})`);
+    }
+  });
   it('omits placeholders for unset commands', () => {
     const def = loadAgents(FIX).get('dev-backend')!;
     const { allowed } = resolveTools(def, { ...rcp, commands: { test: 't' } });

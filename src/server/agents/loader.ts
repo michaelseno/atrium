@@ -62,6 +62,15 @@ const ALWAYS_DISALLOWED = [
   'Bash(git push:*)', 'Bash(git commit:*)', 'Bash(git reset:*)', 'Bash(git checkout:*)', 'Bash(gh:*)', 'WebFetch',
 ];
 
+/**
+ * Credential and agent-config files under HOME (I3), denied for Read/Edit/Write (Read rules also
+ * cover Grep and Glob). `~/` rule syntax verified in ADR-001 spike 2 (`home` / `home-control` modes).
+ */
+export const HOME_DENIED = [
+  '~/.ssh/**', '~/.aws/**', '~/.config/gh/**', '~/.gnupg/**', '~/.netrc', '~/.docker/config.json', '~/.kube/**',
+  '~/.claude/**', '~/.codex/**', '~/.npmrc', '~/.git-credentials', '~/.config/git/credentials',
+];
+
 const WRITE_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit']);
 const baseName = (t: string) => t.split('(')[0]!.trim().toLowerCase();
 
@@ -79,7 +88,7 @@ export function resolveTools(def: AgentDef, s: ProjectSettings): { allowed: stri
     allowed.push(t);
   }
   const disallowed: string[] = [];
-  for (const g of deniedGlobs(s)) disallowed.push(`Read(${g})`, `Edit(${g})`, `Write(${g})`);
+  for (const g of [...deniedGlobs(s), ...HOME_DENIED]) disallowed.push(`Read(${g})`, `Edit(${g})`, `Write(${g})`);
   if (def.access === 'read_only') disallowed.push('Edit', 'Write', 'MultiEdit', 'NotebookEdit');
   disallowed.push(...ALWAYS_DISALLOWED);
   return { allowed: [...new Set(allowed)], disallowed };
