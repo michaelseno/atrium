@@ -13,8 +13,16 @@ import type { PipelineDef, Step, TaskStageDef } from "../pipelines/schema";
 export interface SubtaskState {
   id: string; key: string; stage: SubtaskStage; stepIndex: number; loopCount: number; spec: SubtaskSpec;
 }
+/**
+ * Engine (T11) contract:
+ * - `openDecision`/`openDecisionKind` mirror the task's open decision row. The engine stores the
+ *   kind when it applies `Transition.decision`, and closes the decision when it dispatches
+ *   owner_answered (escalation) or owner_approved / owner_sent_back (final_approval).
+ * - `agentQuestionsThisStep` is persisted from `Transition.agentQuestionsThisStep` when set.
+ */
 export interface TaskState {
   stage: TaskStage; subtasks: SubtaskState[]; openDecision: boolean; agentQuestionsThisStep: number;
+  openDecisionKind?: "escalation" | "final_approval";
 }
 export type JobRef = JobSpec & { id: string };
 
@@ -101,10 +109,24 @@ function stepJob(s: Step, input: Record<string, unknown> = {}, mode?: JobMode): 
   return mkJob(s.role as Role, mode ?? stepMode(s), input);
 }
 
-function architectSubtasks(result: AgentResult): SubtaskSpec[] {
-  // Shape/DAG validation of architect output is Task 6 (validateSubtasks).
+/**
+ * Extract the architect's subtasks, or a rejection reason. Minimal shape check only;
+ * Task 6 adds full DAG validation (validateSubtasks) here.
+ */
+function architectSubtasks(result: AgentResult): { ok: true; subtasks: SubtaskSpec[] } | { ok: false; reason: string } {
   const d = result.data as { subtasks?: unknown } | undefined;
-  return Array.isArray(d?.subtasks) ? (d.subtasks as SubtaskSpec[]) : [];
+  if (d?.subtasks === undefined) return { ok: false, reason: "architect output has no data.subtasks" };
+  if (!Array.isArray(d.subtasks)) return { ok: false, reason: "architect data.subtasks is not an array" };
+  if (d.subtasks.length === 0) return { ok: false, reason: "architect produced no subtasks" };
+  return { ok: true, subtasks: d.subtasks as SubtaskSpec[] };
+}
+
+/**
+ * Re-issue the architect job with `input.rejection`. Task 6 extends this with the
+ * second-failure escalation.
+ */
+export function rejectArchitect(_state: TaskState, job: JobSpec, reason: string): Transition {
+  return merge(none(), { jobs: [{ ...spec(job), input: { ...job.input, rejection: reason } }] });
 }
 
 // ---------------------------------------------------------------- stage entry
@@ -148,6 +170,8 @@ function completeStepsOf(state: TaskState, def: TaskStageDef, p: PipelineDef, ne
  * SEAM (Task 6): entering `building`. Should validate the subtask graph and emit the
  * first ready subtask's first job. Currently emits nothing.
  */
+// NOTE (Task 6): when uiux ran after the architect, `newSubtasks` is [] here — read the
+// architect's subtasks from `state.subtasks` (persisted from the earlier newSubtasks).
 export function enterBuilding(_state: TaskState, _newSubtasks: SubtaskSpec[], _p: PipelineDef): Partial<Transition> {
   return {};
 }
@@ -202,6 +226,9 @@ function onJobFinished(state: TaskState, ev: Extract<EngineEvent, { type: "job_f
     return merge(none(), { decision: decisionOf("escalation", card, resumeJob) });
   }
   if (job.role === coordinator && job.mode === "release_summary" && result.status === "done") {
+    if (stageDef(p, state.stage)?.gate !== "owner_approval") {
+      return fail(`release_summary result not accepted in stage ${state.stage}`);
+    }
     const md = (result.data as { summaryMarkdown?: unknown } | undefined)?.summaryMarkdown;
     return merge(none(), {
       decision: { kind: "final_approval", card: { summaryMarkdown: typeof md === "string" ? md : result.summary } },
@@ -212,6 +239,11 @@ function onJobFinished(state: TaskState, ev: Extract<EngineEvent, { type: "job_f
     const q = result.question;
     if (!q) return escalate(job, result.summary, p);
     const extra = { question: q };
+    // R6: in the owner-lock (refining) stage a question to the owner is chat; the reply
+    // arrives as owner_message → po/refine.
+    if (q.to === "owner" && stageDef(p, state.stage)?.gate === "owner_lock") {
+      return merge(none(), { messages: [{ kind: "question", from: job.role, to: "owner", body: q.text }] });
+    }
     if (q.to === "owner" || state.agentQuestionsThisStep >= p.escalation.maxAgentQuestionsPerStep) {
       return escalate(job, q.text, p, extra);
     }
@@ -254,7 +286,12 @@ function onJobFinished(state: TaskState, ev: Extract<EngineEvent, { type: "job_f
   if (idx < 0) return fail(`job ${job.role}/${job.mode} is not a step of stage ${state.stage}`);
 
   const reset: Partial<Transition> = state.agentQuestionsThisStep > 0 ? { agentQuestionsThisStep: 0 } : {};
-  const produced = def.produces === "subtasks" && idx === 0 ? architectSubtasks(result) : undefined;
+  let produced: SubtaskSpec[] | undefined;
+  if (def.produces === "subtasks" && idx === 0) {
+    const out = architectSubtasks(result);
+    if (!out.ok) return rejectArchitect(state, job, out.reason);
+    produced = out.subtasks;
+  }
   const known = produced ?? state.subtasks.map((s) => s.spec);
   const base = merge(none(), { ...reset, ...(produced ? { newSubtasks: produced } : {}) });
 
@@ -278,11 +315,21 @@ function replan(state: TaskState, p: PipelineDef, input: Record<string, unknown>
 // ---------------------------------------------------------------- entry point
 
 export function transition(state: TaskState, event: EngineEvent, p: PipelineDef): Transition {
+  const t = transitionInner(state, event, p);
+  // Entering a new stage starts a new step: reset the agent-question counter.
+  if (t.stage !== undefined && !t.error && state.agentQuestionsThisStep > 0 && t.agentQuestionsThisStep === undefined) {
+    return { ...t, agentQuestionsThisStep: 0 };
+  }
+  return t;
+}
+
+function transitionInner(state: TaskState, event: EngineEvent, p: PipelineDef): Transition {
   if (state.stage === "pr_opened" || state.stage === "cancelled") {
     return fail(`task is ${state.stage}; ${event.type} ignored`);
   }
-  const ownerGateEvent = event.type === "owner_approved" || event.type === "owner_sent_back";
-  if (state.openDecision && event.type !== "owner_answered" && !(ownerGateEvent && state.stage === "awaiting_approval")) {
+  const decisionEvent = event.type === "owner_answered" || event.type === "owner_approved" || event.type === "owner_sent_back";
+  const finalApprovalOpen = state.openDecision && state.openDecisionKind === "final_approval";
+  if (state.openDecision && !decisionEvent) {
     return fail(`a decision is open; ${event.type} ignored`);
   }
 
@@ -314,19 +361,23 @@ export function transition(state: TaskState, event: EngineEvent, p: PipelineDef)
     }
 
     case "owner_answered": {
-      if (!state.openDecision) return fail("owner_answered but no decision is open");
+      if (!state.openDecision || state.openDecisionKind !== "escalation") {
+        return fail("owner_answered but no escalation decision is open");
+      }
       if (!event.resumeJob) return fail(`decision ${event.decisionId} has no job to resume`);
       const j = event.resumeJob;
       return merge(none(), { jobs: [{ ...spec(j), input: { ...j.input, ownerAnswer: event.answer } }] });
     }
 
     case "owner_approved": {
+      if (!finalApprovalOpen) return fail("owner_approved but no final_approval decision is open");
       const def = stageDef(p, state.stage);
       if (def?.gate !== "owner_approval" || !def.next) return fail(`owner_approved not valid in stage ${state.stage}`);
       return enterStage(state, def.next, p);
     }
 
     case "owner_sent_back": {
+      if (!finalApprovalOpen) return fail("owner_sent_back but no final_approval decision is open");
       const def = stageDef(p, state.stage);
       if (def?.gate !== "owner_approval" || !def.sendBackTo) return fail(`owner_sent_back not valid in stage ${state.stage}`);
       return enterStage(state, def.sendBackTo, p, { firstJobInput: { notes: event.notes }, firstJobMode: "replan" });

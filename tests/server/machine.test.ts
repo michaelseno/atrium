@@ -133,7 +133,7 @@ describe("approval and release", () => {
     expect(t).toEqual({ ...empty, decision: { kind: "final_approval", card: { summaryMarkdown: "# Ready" } } });
   });
   it("owner_approved → stage releasing + job release-manager", () => {
-    expect(transition(st({ stage: "awaiting_approval", openDecision: true }), { type: "owner_approved" }, p)).toEqual({
+    expect(transition(st({ stage: "awaiting_approval", openDecision: true, openDecisionKind: "final_approval" }), { type: "owner_approved" }, p)).toEqual({
       ...empty, stage: "releasing", jobs: [{ role: "release-manager", mode: "work", input: {} }],
     });
   });
@@ -148,7 +148,7 @@ describe("approval and release", () => {
     });
   });
   it("owner_sent_back → stage planning + job architect/replan {notes}", () => {
-    expect(transition(st({ stage: "awaiting_approval", openDecision: true }),
+    expect(transition(st({ stage: "awaiting_approval", openDecision: true, openDecisionKind: "final_approval" }),
       { type: "owner_sent_back", notes: "rename the button" }, p)).toEqual({
       ...empty, stage: "planning", jobs: [{ role: "architect", mode: "replan", input: { notes: "rename the button" } }],
     });
@@ -181,12 +181,12 @@ describe("escalation", () => {
     expect(t).toEqual({ ...empty, decision: { kind: "escalation", card, resumeJob: job } });
   });
   it("owner_answered → re-issues the blocked job with input.ownerAnswer", () => {
-    const t = transition(st({ stage: "planning", openDecision: true }),
+    const t = transition(st({ stage: "planning", openDecision: true, openDecisionKind: "escalation" }),
       { type: "owner_answered", decisionId: "d1", answer: "use sqlite", resumeJob: job }, p);
     expect(t).toEqual({ ...empty, jobs: [{ role: "architect", mode: "work", input: { x: 1, ownerAnswer: "use sqlite" } }] });
   });
   it("owner_answered without a resumable job → error", () => {
-    const t = transition(st({ stage: "planning", openDecision: true }),
+    const t = transition(st({ stage: "planning", openDecision: true, openDecisionKind: "escalation" }),
       { type: "owner_answered", decisionId: "d1", answer: "x" }, p);
     expect(t.jobs).toEqual([]);
     expect(t.error).toMatch(/resume/);
@@ -248,7 +248,7 @@ describe("unparseable output", () => {
 
 describe("open decision", () => {
   it("events ignored while openDecision (except owner_answered) → error set, no jobs", () => {
-    const s = st({ stage: "planning", openDecision: true });
+    const s = st({ stage: "planning", openDecision: true, openDecisionKind: "escalation" });
     const events: EngineEvent[] = [
       { type: "owner_message", text: "hi" },
       finished({ role: "architect", mode: "work", input: {} }, res()),
@@ -261,5 +261,79 @@ describe("open decision", () => {
       expect(t.error).toMatch(/decision/);
       expect(t.stage).toBeUndefined();
     }
+  });
+});
+
+describe("fix round 1", () => {
+  const arch: JobSpec = { role: "architect", mode: "work", input: { a: 1 } };
+  const q = (to: any) => res({ status: "question", question: { to, text: "Dark mode too?" } });
+
+  it("R6: po question to owner in refining → chat message only", () => {
+    const t = transition(st({ stage: "refining" }), finished({ role: "po", mode: "refine", input: {} }, q("owner")), p);
+    expect(t).toEqual({ ...empty, messages: [{ kind: "question", from: "po", to: "owner", body: "Dark mode too?" }] });
+  });
+  it("R6: question to owner outside refining still escalates", () => {
+    const t = transition(st({ stage: "planning" }), finished(arch, q("owner")), p);
+    expect(t.jobs[0]).toMatchObject({ role: "coordinator", mode: "summarize_blocker" });
+    expect(t.messages).toEqual([]);
+  });
+
+  it("owner_approved without an open decision → error", () => {
+    const t = transition(st({ stage: "awaiting_approval" }), { type: "owner_approved" }, p);
+    expect(t.jobs).toEqual([]); expect(t.stage).toBeUndefined(); expect(t.error).toMatch(/final_approval/);
+  });
+  it("owner_approved while an escalation is open → error", () => {
+    const t = transition(st({ stage: "awaiting_approval", openDecision: true, openDecisionKind: "escalation" }),
+      { type: "owner_approved" }, p);
+    expect(t.jobs).toEqual([]); expect(t.stage).toBeUndefined(); expect(t.error).toMatch(/final_approval/);
+  });
+  it("owner_sent_back without a final_approval decision → error", () => {
+    for (const s of [st({ stage: "awaiting_approval" }),
+      st({ stage: "awaiting_approval", openDecision: true, openDecisionKind: "escalation" })]) {
+      const t = transition(s, { type: "owner_sent_back", notes: "n" }, p);
+      expect(t.jobs).toEqual([]); expect(t.error).toMatch(/final_approval/);
+    }
+  });
+  it("owner_answered while the final_approval decision is open → error", () => {
+    const t = transition(st({ stage: "awaiting_approval", openDecision: true, openDecisionKind: "final_approval" }),
+      { type: "owner_answered", decisionId: "d", answer: "x", resumeJob: arch }, p);
+    expect(t.jobs).toEqual([]); expect(t.error).toMatch(/escalation/);
+  });
+  it("late release_summary result outside the owner_approval stage → error", () => {
+    const t = transition(st({ stage: "releasing" }),
+      finished({ role: "coordinator", mode: "release_summary", input: {} }, res({ data: { summaryMarkdown: "x" } })), p);
+    expect(t.decision).toBeUndefined(); expect(t.error).toMatch(/release_summary/);
+  });
+
+  it.each([
+    [undefined, "no data.subtasks"],
+    [{ subtasks: "nope" }, "not an array"],
+    [{ subtasks: [] }, "no subtasks"],
+  ])("architect output %j → re-issued with input.rejection, no advance", (data, reason) => {
+    const t = transition(st({ stage: "planning" }), finished(arch, res({ data })), p);
+    expect(t).toEqual({ ...empty, jobs: [{ role: "architect", mode: "work",
+      input: { a: 1, rejection: expect.stringContaining(reason) } }] });
+    expect(t.newSubtasks).toBeUndefined();
+  });
+  it("architect replan with bad output keeps replan mode", () => {
+    const t = transition(st({ stage: "planning" }), finished({ role: "architect", mode: "replan", input: {} }, res()), p);
+    expect(t.jobs).toEqual([{ role: "architect", mode: "replan", input: { rejection: expect.any(String) } }]);
+  });
+
+  it("qa asks once, then changes_requested → replan carries agentQuestionsThisStep 0", () => {
+    const findings = [{ severity: "major" as const, message: "m" }];
+    const t = transition(st({ stage: "final_review", agentQuestionsThisStep: 1 }),
+      finished({ role: "qa", mode: "final", input: {} }, res({ status: "changes_requested", findings })), p);
+    expect(t).toEqual({ ...empty, stage: "planning", agentQuestionsThisStep: 0,
+      jobs: [{ role: "architect", mode: "replan", input: { findings } }] });
+  });
+  it("counter resets on failed verification, owner_sent_back and owner_approved", () => {
+    const fa = { openDecision: true, openDecisionKind: "final_approval" as const, agentQuestionsThisStep: 1 };
+    expect(transition(st({ stage: "final_review", agentQuestionsThisStep: 1 }),
+      { type: "verification", passed: false, output: "x" }, p).agentQuestionsThisStep).toBe(0);
+    expect(transition(st({ stage: "awaiting_approval", ...fa }), { type: "owner_sent_back", notes: "n" }, p)
+      .agentQuestionsThisStep).toBe(0);
+    expect(transition(st({ stage: "awaiting_approval", ...fa }), { type: "owner_approved" }, p)
+      .agentQuestionsThisStep).toBe(0);
   });
 });
