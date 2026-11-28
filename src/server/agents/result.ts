@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ROLES, type AgentResult, type Role } from '../domain/types.js';
+import { ROLES, type AgentResult, type JobMode, type Role } from '../domain/types.js';
 
 const role = z.enum(ROLES as unknown as [Role, ...Role[]]);
 
@@ -44,19 +44,37 @@ const decisionCard = z.object({
   recommendation: z.string(),
 });
 
-const dataSchemas: Partial<Record<Role, z.ZodType>> = {
-  architect: z.object({ subtasks: z.array(subtaskSpec).min(1) }),
-  po: z.object({ specMarkdown: z.string(), readyToLock: z.boolean() }),
-  coordinator: z.union([
-    z.object({ card: decisionCard }),
-    z.object({ summaryMarkdown: z.string() }),
-  ]),
-  'release-manager': z.object({ prTitle: z.string(), prBody: z.string() }),
-};
+const doc = z.string().min(1);
+
+/**
+ * Role payload schema for a given mode, or null when the role/mode carries no required payload.
+ * `mode` is optional for callers that do not know it; mode-specific requirements
+ * (architect designMarkdown in work/replan, qa reportMarkdown in final) apply only when it is given.
+ */
+function dataSchemaFor(role: Role, mode?: JobMode): z.ZodType | null {
+  switch (role) {
+    case 'architect': {
+      const design = mode === 'work' || mode === 'replan' ? doc : doc.optional();
+      return z.object({ subtasks: z.array(subtaskSpec).min(1), designMarkdown: design });
+    }
+    case 'po':
+      return z.object({ specMarkdown: z.string(), readyToLock: z.boolean() });
+    case 'uiux':
+      return z.object({ uiSpecMarkdown: doc });
+    case 'qa':
+      return mode === 'final' ? z.object({ reportMarkdown: doc }) : null;
+    case 'coordinator':
+      return z.union([z.object({ card: decisionCard }), z.object({ summaryMarkdown: z.string() })]);
+    case 'release-manager':
+      return z.object({ prTitle: z.string(), prBody: z.string() });
+    default:
+      return null;
+  }
+}
 
 const BLOCK = /(?:^|\n)```atrium-result[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```/g;
 
-export function parseResult(text: string, forRole: Role): AgentResult | { error: string } {
+export function parseResult(text: string, forRole: Role, mode?: JobMode): AgentResult | { error: string } {
   const matches = [...text.matchAll(BLOCK)];
   const last = matches[matches.length - 1];
   if (!last) return { error: 'no atrium-result block found' };
@@ -70,7 +88,12 @@ export function parseResult(text: string, forRole: Role): AgentResult | { error:
   if (!parsed.success) return { error: `invalid atrium-result: ${formatIssues(parsed.error)}` };
   const result = parsed.data as AgentResult;
 
-  const ds = dataSchemas[forRole];
+  // Answer-mode results only answer a question; they carry no role payload.
+  if (mode === 'answer') {
+    result.data = undefined;
+    return result;
+  }
+  const ds = dataSchemaFor(forRole, mode);
   // Role payloads are only required on a completed step; other statuses carry no deliverable.
   const requiresData = result.status === 'done';
   if (ds && (requiresData || result.data !== undefined)) {

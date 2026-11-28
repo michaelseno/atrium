@@ -61,3 +61,34 @@ describe('parseResult', () => {
     expect('error' in parseResult(block({ ...base, status: 'question', question: q }), 'qa')).toBe(false);
   });
 });
+
+describe('parseResult mode-aware data', () => {
+  const st = { key: 'a', title: 't', description: 'd', acceptance: ['x'], area: 'backend', tags: [], dependsOn: [] };
+  it('architect answer with no data parses', () => {
+    expect('error' in parseResult(block(base), 'architect', 'answer')).toBe(false);
+  });
+  it('answer mode drops any data payload', () => {
+    const r = parseResult(block({ ...base, data: { subtasks: 'garbage' } }), 'architect', 'answer');
+    expect('error' in r).toBe(false);
+    expect((r as any).data).toBeUndefined();
+  });
+  it('architect work/replan require designMarkdown', () => {
+    expect('error' in parseResult(block({ ...base, data: { subtasks: [st] } }), 'architect', 'work')).toBe(true);
+    expect('error' in parseResult(block({ ...base, data: { subtasks: [st] } }), 'architect', 'replan')).toBe(true);
+    expect('error' in parseResult(block({ ...base, data: { subtasks: [st], designMarkdown: '# D' } }), 'architect', 'work')).toBe(false);
+  });
+  it('qa final requires reportMarkdown; qa work does not', () => {
+    expect('error' in parseResult(block(base), 'qa', 'final')).toBe(true);
+    expect('error' in parseResult(block({ ...base, data: { reportMarkdown: '# R' } }), 'qa', 'final')).toBe(false);
+    expect('error' in parseResult(block(base), 'qa', 'work')).toBe(false);
+  });
+  it('uiux done requires uiSpecMarkdown', () => {
+    expect('error' in parseResult(block(base), 'uiux', 'work')).toBe(true);
+    expect('error' in parseResult(block({ ...base, data: { uiSpecMarkdown: '# U' } }), 'uiux', 'work')).toBe(false);
+    expect('error' in parseResult(block(base), 'uiux', 'answer')).toBe(false);
+  });
+  it('po and release-manager answers need no data', () => {
+    expect('error' in parseResult(block(base), 'po', 'answer')).toBe(false);
+    expect('error' in parseResult(block(base), 'release-manager', 'answer')).toBe(false);
+  });
+});
