@@ -196,6 +196,22 @@ Live updates while runs are in progress.
 
 If §8 finds that unattended CLI use isn't allowed on Pro/Plus, or that it moves to a separate credit, **build stops and the decision goes back to the owner** before any code exists. The owner already accepts a plan upgrade or the API when needed. The runner abstraction means only §5.4 defaults change.
 
+### 5.15 Project context: local and GitHub (owner requirement)
+
+Atrium stays project-agnostic. Registering a project means giving it a local path. Atrium reads the GitHub remote from git, and the owner can override it. Before planning a task, and again before final review, Atrium builds a **context snapshot** from both sources:
+- **Local:** current branch, uncommitted and untracked files, the project's CLAUDE.md/AGENTS.md, `docs/`, and the configured commands.
+- **GitHub (read-only, via `gh`):** open and recent issues (including tracking or epic issues), open PRs, recent merged PRs, branches, and CI status, if any.
+- **Divergence check:** run `git fetch`, then compare local and remote. If the base branch is behind the remote, or open work overlaps the task (an open issue or PR on the same area), warn the agents and put it on the task card.
+
+Agents receive a summary of the snapshot, not raw dumps. GitHub access stays read-only, except that `release-manager` pushes and opens the PR after approval. **[call]** Agents don't create, edit, or close issues in Phase 1. Linking a task to an existing issue is allowed, and the PR body references it.
+
+Note on §5.7: RCP already tracks its work in GitHub Issues (tracking issues per workstream). That makes a later "task ↔ issue" link or sync more valuable. It's still deferred, but the snapshot makes it a small addition.
+
+### 5.16 Secrets and environment **[call]**
+
+- Agent runs never get cloud credentials (for example AWS for RCP's infra) or the owner's `.env`/local config folders. Each project lists **denied paths**; RCP: `.local-configs/`, `.env*`, `.claude/settings.local.json`.
+- No deploy or `infra` apply commands in Phase 1, for any project.
+
 ## 6. Decided by the owner
 
 - Approach A: local service that runs the Claude and Codex CLIs.
@@ -214,6 +230,14 @@ If §8 finds that unattended CLI use isn't allowed on Pro/Plus, or that it moves
 - Exact limit-error detection per CLI, and the backoff values.
 - Schema details, beyond keeping an append-only event log.
 - UI layout and styling.
+
+## 7a. First project: RCP (facts as of 2026-11-28)
+
+- Local: `~/Documents/Development/2026_fortfolio_projects/release-confidence-platform`. GitHub: `michaelseno/release-confidence-platform`.
+- Python 3.11, `uv`, pytest, and ruff. **Full test suite passes: 2394 passed, 2 skipped, ~48s.** That's good enough for QA sign-off as-is.
+- It has its own CLAUDE.md and AGENTS.md (237 lines each) and an existing `docs/` structure (architecture, qa, product, uiux, bugs, release, …).
+- The local copy is often on a work branch with uncommitted files. That's why worktrees (§5.8) matter.
+- No open PRs. About 9 open tracking/work issues. No CI runs on GitHub, so local tests are the only gate.
 
 ## 8. Before build
 
