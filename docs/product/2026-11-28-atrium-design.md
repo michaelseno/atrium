@@ -1,7 +1,7 @@
 # Atrium — Design (Phase 1: SDLC)
 
 Date: 2026-11-28
-Status: Approved by owner 2026-11-28 (open to later revision)
+Status: Approved by owner 2026-11-28; reconciled 2026-11-28 (see §9)
 Name: Atrium (repo: github.com/michaelseno/atrium, local: ~/Documents/Claude/atrium)
 
 Items marked **[call]** were proposed by Claude, not decided by the owner. Review those first.
@@ -243,3 +243,26 @@ Note on §5.7: RCP already tracks its work in GitHub Issues (tracking issues per
 
 - Re-verify current Anthropic and OpenAI terms for unattended CLI use on subscription plans.
 - Install Codex CLI and sign in with ChatGPT Plus.
+
+## 9. Reconciliation after the workflow & expansion review (owner-approved 2026-11-28)
+
+Source: `docs/product/2026-11-28-atrium-workflow-and-expansion-proposal.md`. These supersede conflicting text above.
+
+**M1 corrections (in scope now)**
+- **Commits and pushes are engine-owned.** Agents edit files only. The engine commits after the commit guard. At release, `release-manager` writes the PR title and body, and the engine pushes and opens the PR. This supersedes the wording in §5.2 step 7.
+- **Send-back goes through the architect.** An owner send-back or final-review failure goes to `architect` in replan mode. The architect **appends** subtasks (existing done subtasks stay done), and then building resumes on the same branch. This supersedes "re-enters Building" in §5.2 step 6.
+- **Usage guardrails are in M1.** This covers the rolling-window run limits, the wait reason and until-time shown in the UI, and the agent activity strip. Soft budgets per runner remain M2. Default limits: 25 runs per 5 h window, **20 runs per task per window** (raised from 10, because one ~2-subtask task needs about 17 runs), 150 per week, 30 min per run.
+- **Approval is bound to the reviewed revision.** The final-approval decision records the commit SHA that passed final verification. Release refuses unless the task branch HEAD equals that SHA and the worktree is clean. A send-back invalidates it.
+- **Execution confinement.** Agent runs and project commands get an allow-listed environment only: `PATH, HOME, LANG, TMPDIR, USER, SHELL`, plus variables a project explicitly declares. There is no network sandbox in M1. That residual risk is documented in ADR-002, and it is why the first real-project run is supervised.
+- **Local API protection.** The server binds to loopback and validates `Host` and `Origin`. Every mutating request requires a per-launch control token. The intended UI and SSE keep working.
+- **Provenance.** Each run records the requested model, the observed model (where reported), the Claude CLI version, and the assignment-policy version.
+- **Registration** is CLI-only in M1. The Projects view lists registered projects (read-only).
+- **HITL.** For tasks Atrium runs, the dashboard **Approve** action on the final-approval card *is* the owner's HITL validation for that task's PR. Building Atrium itself keeps the "HITL validation successful" phrase gate.
+- **[call] items** in this document are accepted by the owner as written, except where this section changes them.
+
+**Qualified claims**
+- §5.10: pipelines-as-data is the goal. The engine's side effects (worktrees, commits, PRs) are SDLC-specific today. The first non-SDLC workflow will test the "no engine changes" claim, and may require a capability layer.
+
+**Deferred (not M1)**
+- **M2:** Codex runner; static role, model and effort assignments with usage pools and explicit fallback policies (default: wait; never silently switch provider, model, or enable API billing); an `architecture-reviewer` role triggered by an `architecture` tag for contract, schema, and infra changes.
+- **Later:** routing by size and impact; effort forecasting; evidence reuse; failure classification for environment vs. product defects; logical split of the control service and execution worker; secure mobile approvals bound to revision, task generation, and decision id; the first non-SDLC workflow; higher concurrency.
