@@ -1,7 +1,7 @@
 import { monotonicFactory } from "ulid";
 import type { Db } from "./connection";
 import type {
-  DecisionCard, DecisionRow, JobMode, JobRow, JobSpec, JobStatus, MessageRow, PendingEffectRow, ProjectRow, ProjectSettings,
+  DecisionCard, DecisionRow, EventRow, JobMode, JobRow, JobSpec, JobStatus, MessageRow, PendingEffectRow, ProjectRow, ProjectSettings,
   Role, RunnerStateRow, RunRow, SnapshotRow, SubtaskRow, SubtaskSpec, SubtaskStage, TaskRow, TaskStage,
 } from "../domain/types";
 
@@ -170,6 +170,11 @@ export class Repo {
   updateDecision(id: string, p: { status?: string; answer?: unknown; answeredAt?: string | null }): void {
     this.update("decisions", id, { status: "status", answer: "answer_json", answeredAt: "answered_at" },
       { ...p, answer: p.answer === undefined ? undefined : json(p.answer) });
+  }
+
+  // events (appended only through EventBus)
+  listEvents(taskId: string): EventRow[] {
+    return this.db.prepare("SELECT * FROM events WHERE task_id = ? ORDER BY id").all(taskId) as EventRow[];
   }
 
   // snapshots
