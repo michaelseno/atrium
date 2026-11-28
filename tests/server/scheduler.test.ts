@@ -672,6 +672,73 @@ describe("Engine", () => {
     expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
   }, 60_000);
 
+  describe("verification is bound to the commit it started on (I2)", () => {
+    function withVerify(script: Script, verify: NonNullable<EngineOptions["verify"]>) {
+      const { repo, bus, runner } = setup(script);
+      const engine = new Engine({ repo, bus, runner, gh: fakeGh, now: () => T0, dataDir: path.join(tmp, `data${n++}`), verify });
+      engines.push(engine);
+      return { repo, engine, runner };
+    }
+    async function run(ctx: { repo: Repo; engine: Engine }, title: string) {
+      const { project } = mkProject(ctx.repo);
+      const task = await ctx.engine.createTask({ projectId: project.id, title, idea: "i" });
+      await ctx.engine.runUntilIdle();
+      await ctx.engine.lock(task.id);
+      await ctx.engine.runUntilIdle();
+      return task;
+    }
+    const verifications = (repo: Repo, taskId: string) =>
+      types(repo, taskId).filter((e) => e.type === "verification").map((e) => JSON.parse(e.payload_json) as { subtaskId: string | null; passed: boolean });
+
+    it("final verification that moves HEAD fails, records no verified_sha and replans with the reason", async () => {
+      let repoRef: Repo;
+      const ctx = withVerify(happy({}, [S1]), async (wt) => {
+        const t = repoRef.db.prepare("SELECT stage FROM tasks").get() as { stage: string };
+        if (t.stage === "final_review") {
+          fs.writeFileSync(path.join(wt, "planted.txt"), "x\n");
+          g(wt, "add", "-A"); g(wt, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "planted by a test");
+        }
+        return { passed: true, output: "all green" };
+      });
+      repoRef = ctx.repo;
+      const task = await run(ctx, "Moves HEAD");
+      expect(verifications(ctx.repo, task.id).map((v) => [v.subtaskId === null, v.passed])).toEqual([[false, true], [true, false]]);
+      expect(ctx.repo.getTask(task.id)!.verified_sha).toBeNull();
+      expect(ctx.repo.listDecisions({ taskId: task.id }).some((d) => d.kind === "final_approval")).toBe(false);
+      const replan = ctx.repo.listJobs({ taskId: task.id }).find((j) => j.role === "architect" && j.mode === "replan")!;
+      expect(JSON.parse(replan.input_json).verificationOutput).toMatch(/all green[\s\S]*HEAD moved from [0-9a-f]{40} to [0-9a-f]{40}/);
+    }, 60_000);
+
+    it("subtask verification that leaves uncommitted files fails and the dev reworks with the reason", async () => {
+      let calls = 0;
+      const ctx = withVerify(happy({}, [S1]), async (wt) => {
+        if (++calls === 1) fs.writeFileSync(path.join(wt, "coverage.out"), "x\n");
+        return { passed: true, output: "tests ok" };
+      });
+      const task = await run(ctx, "Dirty after");
+      const subVer = verifications(ctx.repo, task.id).filter((v) => v.subtaskId !== null).map((v) => v.passed);
+      expect(subVer).toEqual([false, true]);
+      const devJobs = ctx.repo.listJobs({ taskId: task.id }).filter((j) => j.role === "dev-backend");
+      expect(devJobs).toHaveLength(2);
+      expect(JSON.parse(devJobs[1]!.input_json).verificationOutput).toMatch(/left uncommitted changes:\n\?\? coverage\.out/);
+      expect(ctx.repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+    }, 60_000);
+
+    it("a worktree that is dirty before verification fails without running the project commands", async () => {
+      let calls = 0;
+      const ctx = withVerify(happy({
+        "qa/work": (c, k) => { if (k === 1) fs.writeFileSync(path.join(c.cwd, "stray.txt"), "x\n"); return done(); },
+      }, [S1]), async () => { calls++; return { passed: true, output: "ok" }; });
+      const task = await run(ctx, "Dirty before");
+      const subVer = verifications(ctx.repo, task.id).filter((v) => v.subtaskId !== null).map((v) => v.passed);
+      expect(subVer).toEqual([false, true]);
+      const devJobs = ctx.repo.listJobs({ taskId: task.id }).filter((j) => j.role === "dev-backend");
+      expect(JSON.parse(devJobs[1]!.input_json).verificationOutput).toMatch(/verification not run: the worktree has uncommitted changes:\n\?\? stray\.txt/);
+      // Only the later (clean) subtask verification and the final one ran the commands.
+      expect(calls).toBe(2);
+    }, 60_000);
+  });
+
   it("a commit that throws escalates instead of crashing", async () => {
     const { repo, bus, runner } = setup(happy({}, [S1]));
     const engine = new Engine({

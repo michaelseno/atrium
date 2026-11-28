@@ -95,12 +95,24 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
   if (fx.verify) {
     const { task, project } = projectOf();
     const wt = requireWorktree(task);
+    // I2: the verified commit is the HEAD recorded BEFORE the project commands (agent-written code) ran,
+    // on a clean worktree; the commands must leave both HEAD and the clean status unchanged.
+    const before = await headAndStatus(wt);
     let r: { passed: boolean; output: string };
-    try { r = await ctx.verify(wt, project.settings); } catch (e) { if (isCrash(e)) throw e; r = { passed: false, output: `verification error: ${(e as Error).message}` }; }
+    if (!before.head || before.status) {
+      r = { passed: false, output: `[verification not run: ${before.head ? `the worktree has uncommitted changes:\n${before.status}` : "HEAD could not be read"}]` };
+    } else {
+      try { r = await ctx.verify(wt, project.settings); } catch (e) { if (isCrash(e)) throw e; r = { passed: false, output: `verification error: ${(e as Error).message}` }; }
+      const after = await headAndStatus(wt);
+      if (after.head !== before.head) {
+        r = { passed: false, output: `${r.output}\n[verification failed: HEAD moved from ${before.head} to ${after.head || "?"} while the project commands ran]` };
+      } else if (after.status) {
+        r = { passed: false, output: `${r.output}\n[verification failed: the project commands left uncommitted changes:\n${after.status}]` };
+      }
+    }
     if (!fx.verify.subtaskId) {
       // Final verification: bind the owner's approval to exactly this commit (amendment 4).
-      const head = r.passed ? (await git(wt, ["rev-parse", "HEAD"])).stdout.trim() || null : null;
-      repo.updateTask(taskId, { verifiedSha: head });
+      repo.updateTask(taskId, { verifiedSha: r.passed ? before.head : null });
     }
     bus.append(taskId, "verification", { subtaskId: fx.verify.subtaskId ?? null, passed: r.passed });
     const event: EngineEvent = { type: "verification", passed: r.passed, output: r.output };
@@ -210,6 +222,14 @@ function blockedFeedback(c: NonNullable<SideEffects["commit"]>, ctx: EffectsCtx,
     card: { title: "Commit blocked on denied paths", context: finding.message,
       options: [{ label: "Retry", tradeoffs: "The dev step reruns with the finding." }], recommendation: "Retry." },
   };
+}
+
+/** HEAD sha ("" if unreadable) and `git status --porcelain` output ("" when clean; first 2000 chars). */
+async function headAndStatus(wt: string): Promise<{ head: string; status: string }> {
+  const h = await git(wt, ["rev-parse", "HEAD"]);
+  const s = await git(wt, ["status", "--porcelain"]);
+  const status = s.code === 0 ? s.stdout.trim().slice(0, 2000) : `git status failed: ${s.stderr.trim()}`;
+  return { head: h.code === 0 ? h.stdout.trim() : "", status };
 }
 
 function requireWorktree(task: TaskRow): string {
