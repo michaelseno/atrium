@@ -64,6 +64,7 @@ export class Repo {
       .all({ a: f.projectId ?? null, b: f.stage ?? null }) as TaskRow[];
   }
   updateTask(id: string, p: {
+    verifiedSha?: string | null;
     title?: string; stage?: TaskStage; branch?: string | null; worktreePath?: string | null; specMd?: string | null;
     agentQuestionsThisStep?: number; readyToLock?: number; warning?: string | null; designPath?: string | null;
     uiSpecPath?: string | null; qaReportPath?: string | null; specPath?: string | null; prUrl?: string | null;
@@ -71,7 +72,7 @@ export class Repo {
     this.update("tasks", id, {
       title: "title", stage: "stage", branch: "branch", worktreePath: "worktree_path", specMd: "spec_md",
       agentQuestionsThisStep: "agent_questions_this_step", readyToLock: "ready_to_lock", warning: "warning",
-      designPath: "design_path", uiSpecPath: "ui_spec_path", qaReportPath: "qa_report_path", specPath: "spec_path", prUrl: "pr_url",
+      designPath: "design_path", uiSpecPath: "ui_spec_path", qaReportPath: "qa_report_path", specPath: "spec_path", prUrl: "pr_url", verifiedSha: "verified_sha",
     }, p, { updated_at: now() });
   }
 
@@ -114,10 +115,10 @@ export class Repo {
 
   // runs
   /** `startedAt` lets the engine use its injected clock (guardrails count runs by started_at). */
-  insertRun(i: { jobId: string; runner: string; promptVersion?: string | null; startedAt?: string }): RunRow {
+  insertRun(i: { jobId: string; runner: string; promptVersion?: string | null; startedAt?: string; modelRequested?: string | null; policyVersion?: string | null }): RunRow {
     const id = ulid();
-    this.db.prepare("INSERT INTO runs(id,job_id,runner,prompt_version,started_at) VALUES (?,?,?,?,?)")
-      .run(id, i.jobId, i.runner, i.promptVersion ?? null, i.startedAt ?? now());
+    this.db.prepare("INSERT INTO runs(id,job_id,runner,prompt_version,started_at,model_requested,policy_version) VALUES (?,?,?,?,?,?,?)")
+      .run(id, i.jobId, i.runner, i.promptVersion ?? null, i.startedAt ?? now(), i.modelRequested ?? null, i.policyVersion ?? null);
     return this.getRun(id)!;
   }
   getRun(id: string): RunRow | undefined {
@@ -134,8 +135,10 @@ export class Repo {
   listRuns(jobId: string): RunRow[] {
     return this.db.prepare("SELECT * FROM runs WHERE job_id = ? ORDER BY id").all(jobId) as RunRow[];
   }
-  updateRun(id: string, p: { status?: string; endedAt?: string | null; exitCode?: number | null; rawOutput?: string | null; result?: unknown; usage?: unknown }): void {
-    this.update("runs", id, { status: "status", endedAt: "ended_at", exitCode: "exit_code", rawOutput: "raw_output", result: "result_json", usage: "usage_json" },
+  updateRun(id: string, p: { status?: string; endedAt?: string | null; exitCode?: number | null; rawOutput?: string | null; result?: unknown; usage?: unknown;
+    modelObserved?: string | null; cliVersion?: string | null }): void {
+    this.update("runs", id, { status: "status", endedAt: "ended_at", exitCode: "exit_code", rawOutput: "raw_output", result: "result_json", usage: "usage_json",
+      modelObserved: "model_observed", cliVersion: "cli_version" },
       { ...p, result: p.result === undefined ? undefined : json(p.result), usage: p.usage === undefined ? undefined : json(p.usage) });
   }
 
@@ -151,10 +154,10 @@ export class Repo {
   }
 
   // decisions
-  insertDecision(i: { taskId: string; subtaskId?: string | null; kind: string; card: DecisionCard | { summaryMarkdown: string }; resumeJob?: JobSpec | null }): DecisionRow {
+  insertDecision(i: { taskId: string; subtaskId?: string | null; kind: string; card: DecisionCard | { summaryMarkdown: string }; resumeJob?: JobSpec | null; reviewedSha?: string | null }): DecisionRow {
     const id = ulid();
-    this.db.prepare("INSERT INTO decisions(id,task_id,subtask_id,kind,card_json,created_at,resume_job_json) VALUES (?,?,?,?,?,?,?)")
-      .run(id, i.taskId, i.subtaskId ?? null, i.kind, json(i.card), now(), i.resumeJob ? json(i.resumeJob) : null);
+    this.db.prepare("INSERT INTO decisions(id,task_id,subtask_id,kind,card_json,created_at,resume_job_json,reviewed_sha) VALUES (?,?,?,?,?,?,?,?)")
+      .run(id, i.taskId, i.subtaskId ?? null, i.kind, json(i.card), now(), i.resumeJob ? json(i.resumeJob) : null, i.reviewedSha ?? null);
     return this.getDecision(id)!;
   }
   getDecision(id: string): DecisionRow | undefined {

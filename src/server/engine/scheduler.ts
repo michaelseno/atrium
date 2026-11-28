@@ -23,7 +23,7 @@ import { defaultGh, summarizeSnapshot, type GhExec, type Snapshot } from "../con
 import { guardedCommit, runVerification } from "../git/worktree";
 import { toProject } from "../projects/registry";
 import { loadPipeline, type PipelineDef } from "../pipelines/schema";
-import { loadSettings, resolvePaths } from "../config";
+import { loadSettings, policyVersion, resolvePaths } from "../config";
 import { transition, type EngineEvent, type Transition } from "./machine";
 import {
   applyEffects, attemptOf, jobRef, loadTaskState,
@@ -206,7 +206,10 @@ export class Engine {
     const startedAt = this.now().toISOString();
     const def = this.agents.get(job.role);
     const run = this.repo.db.transaction(() => {
-      const r = this.repo.insertRun({ jobId: job.id, runner: job.runner, promptVersion: def?.version ?? null, startedAt });
+      const r = this.repo.insertRun({
+        jobId: job.id, runner: job.runner, promptVersion: def?.version ?? null, startedAt,
+        modelRequested: loadSettings(this.repo).modelFor(job.role), policyVersion: policyVersion(this.repo),
+      });
       this.repo.updateJob(job.id, { status: "running", waitReason: null, notBefore: null, runId: r.id });
       this.bus.append(job.task_id, "job_started", { jobId: job.id, role: job.role, mode: job.mode, runId: r.id });
       return r;
@@ -220,13 +223,17 @@ export class Engine {
 
   private async execute(job: JobRow, runId: string, def: AgentDef | undefined): Promise<void> {
     const outcome = await this.invokeRunner(job, def);
+    const cliVersion = this.runner.cliVersion ? await this.runner.cliVersion().catch(() => null) : null;
     const taskId = job.task_id!;
     const ref = jobRef(job);
     const stillCurrent = () => {
       const cur = this.repo.getJob(job.id);
       return cur?.status === "running" && cur.run_id === runId ? null : "job superseded (recovered or re-run)";
     };
-    const endRun = (p: Parameters<Repo["updateRun"]>[1]) => this.repo.updateRun(runId, { endedAt: this.now().toISOString(), ...p });
+    const endRun = (p: Parameters<Repo["updateRun"]>[1]) => this.repo.updateRun(runId, {
+      endedAt: this.now().toISOString(), cliVersion,
+      modelObserved: outcome.kind === "ok" ? outcome.modelObserved ?? null : null, ...p,
+    });
 
     if (outcome.kind === "limit") {
       await this.withTaskLock(taskId, async () => {
@@ -316,6 +323,7 @@ export class Engine {
       return await this.runner.run({
         system: prompt.system, user: prompt.user, cwd, allowedTools: tools.allowed, disallowedTools: tools.disallowed,
         timeoutMs: settings.guardrails.runTimeoutMin * 60_000, model: settings.modelFor(job.role),
+        ...(project.settings.env?.length ? { projectEnv: project.settings.env } : {}),
       });
     } catch (e) {
       return { kind: "error", message: `runner failed: ${(e as Error).message}`, raw: "" };

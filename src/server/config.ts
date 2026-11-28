@@ -2,6 +2,7 @@
  * Engine settings (read from the `settings` table on every use, so an owner change takes
  * effect on the next tick) and data-directory paths.
  */
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Repo } from "./db/repo";
@@ -15,9 +16,9 @@ export interface Guardrails {
   runTimeoutMin: number;
 }
 
-/** Plan Global Constraints (owner, 2026-11-28). Used for any key missing from the settings row. */
+/** Plan Global Constraints (owner, 2026-11-28; per-task cap raised to 20 by amendment). Used for any key missing from the settings row. */
 export const DEFAULT_GUARDRAILS: Guardrails = {
-  windowHours: 5, maxRunsPerWindow: 25, maxRunsPerTaskPerWindow: 10, maxRunsPerWeek: 150, runTimeoutMin: 30,
+  windowHours: 5, maxRunsPerWindow: 25, maxRunsPerTaskPerWindow: 20, maxRunsPerWeek: 150, runTimeoutMin: 30,
 };
 
 export interface EngineSettings {
@@ -39,6 +40,12 @@ export function loadSettings(repo: Repo): EngineSettings {
     modelFor: (role) => models[role] ?? (role === "architect" ? "opus" : "sonnet"),
     runnerFor: (role) => runners[role] ?? "claude-cli",
   };
+}
+
+/** sha256 (12 hex) of the role -> runner / model policy, recorded on every run. */
+export function policyVersion(repo: Repo): string {
+  const policy = { runnerForRole: repo.getSetting("runnerForRole") ?? null, modelForRole: repo.getSetting("modelForRole") ?? null };
+  return createHash("sha256").update(JSON.stringify(policy)).digest("hex").slice(0, 12);
 }
 
 /** Repo root (holds `agents/` and `pipelines/`). */

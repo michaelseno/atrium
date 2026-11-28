@@ -125,8 +125,6 @@ const branchLog = (wt: string) => g(wt, "log", "--format=%s", "main..HEAD").trim
 describe("Engine", () => {
   it("full happy path with scripted runner", async () => {
     const { repo, engine, runner } = setup(happy());
-    // 12 runs for a 2-subtask task exceed the default per-task cap (10); the cap itself is tested below.
-    repo.setSetting("guardrails", { windowHours: 5, maxRunsPerWindow: 25, maxRunsPerTaskPerWindow: 20, maxRunsPerWeek: 150, runTimeoutMin: 30 });
     const { project, origin } = mkProject(repo);
     const task = await engine.createTask({ projectId: project.id, title: "Add login", idea: "users log in" });
     await engine.runUntilIdle();
@@ -152,6 +150,11 @@ describe("Engine", () => {
       "qa/final", "quality-reviewer/work", "coordinator/release_summary",
     ]);
     expect(runner.calls.find((c) => c.role === "architect")!.model).toBe("opus");
+    // run provenance (unknown values null: the scripted runner reports no model / cli version)
+    const archJob = repo.listJobs({ taskId: task.id }).find((j) => j.role === "architect")!;
+    expect(repo.listRuns(archJob.id)[0]).toMatchObject({ model_requested: "opus", model_observed: null, cli_version: null });
+    expect(repo.listRuns(archJob.id)[0]!.policy_version).toMatch(/^[0-9a-f]{12}$/);
+    expect(repo.listRuns(archJob.id)[0]!.prompt_version).toMatch(/^[0-9a-f]{12}$/);
     expect(runner.calls.find((c) => c.role === "dev-frontend")!.user).toContain("UI SPEC MARKER");
     expect(runner.calls.find((c) => c.role === "design-reviewer")!.user).toContain("UI SPEC MARKER");
     // write roles ran in the task worktree, never the owner's checkout
@@ -220,6 +223,7 @@ describe("Engine", () => {
       clock.t = new Date(1900000000 * 1000 + 60_000);
       await engine.tick();
       expect(repo.listRuns(job!.id)).toHaveLength(2);
+      expect(repo.listRuns(job!.id)[1]).toMatchObject({ model_requested: "sonnet", model_observed: "claude-fake-model", cli_version: "9.9.9 (Fake Claude)", status: "unparseable" });
       expect(repo.getJob(job!.id)!.status).toBe("failed");
       const retry = repo.listJobs({ taskId: task.id }).find((j) => j.retry_of === job!.id)!;
       expect(retry).toMatchObject({ role: "po", mode: "refine", status: "queued" });
@@ -400,7 +404,7 @@ describe("Engine", () => {
     expect(runner.maxActive).toBe(1);
   });
 
-  it("guardrails pause jobs before the cap", async () => {
+  it("guardrails pause jobs before the cap (per-task cap 20 after migration 002)", async () => {
     const { repo, engine, runner, clock } = setup(() => done({ specMarkdown: "x", readyToLock: false }));
     const { project } = mkProject(repo);
     const a = await engine.createTask({ projectId: project.id, title: "A", idea: "i" });
@@ -412,17 +416,17 @@ describe("Engine", () => {
         repo.insertRun({ jobId: j.id, runner: "claude-cli", startedAt: new Date(clock.t.getTime() - (firstMinAgo - i) * 60_000).toISOString() });
       }
     };
-    seedRuns(a.id, 10, 60); // oldest 60 minutes ago
+    seedRuns(a.id, 20, 60); // oldest 60 minutes ago
     await engine.tick();
     const aJob = repo.listJobs({ taskId: a.id }).find((j) => j.status !== "done")!;
     expect(aJob).toMatchObject({ status: "waiting_runner", wait_reason: "budget:task" });
     expect(aJob.not_before).toBe(new Date(clock.t.getTime() - 60 * 60_000 + 5 * 3600_000).toISOString());
     expect(runner.calls).toHaveLength(1); // task B still ran
     expect(repo.listJobs({ taskId: b.id }).filter((j) => j.status === "done")).toHaveLength(1);
-    expect(agentActivity(repo, clock.t).guardrails).toEqual({ runsThisWindow: 11, maxRunsPerWindow: 25, runsThisWeek: 11, maxRunsPerWeek: 150 });
+    expect(agentActivity(repo, clock.t).guardrails).toEqual({ runsThisWindow: 21, maxRunsPerWindow: 25, runsThisWeek: 21, maxRunsPerWeek: 150 });
 
     // 25 runs globally -> every job waits with budget:window
-    seedRuns(b.id, 14, 30);
+    seedRuns(b.id, 4, 30);
     const c = await engine.createTask({ projectId: project.id, title: "C", idea: "i" });
     await engine.tick();
     expect(runner.calls).toHaveLength(1);

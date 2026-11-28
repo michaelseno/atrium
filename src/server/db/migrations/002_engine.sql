@@ -34,3 +34,17 @@ CREATE TABLE pending_effects (
   finished_at TEXT
 );
 CREATE INDEX idx_pending_effects_status ON pending_effects(status, task_id);
+
+-- Owner amendment (2026-11-28): per-task window cap 10 -> 20, only if the owner has not changed it.
+UPDATE settings SET value_json = json_set(value_json, '$.maxRunsPerTaskPerWindow', 20)
+ WHERE key = 'guardrails' AND json_extract(value_json, '$.maxRunsPerTaskPerWindow') = 10;
+
+-- Run provenance (null when unknown). policy_version = sha of the runnerForRole/modelForRole settings.
+ALTER TABLE runs ADD COLUMN model_requested TEXT;
+ALTER TABLE runs ADD COLUMN model_observed TEXT;
+ALTER TABLE runs ADD COLUMN cli_version TEXT;
+ALTER TABLE runs ADD COLUMN policy_version TEXT;
+
+-- Approval is bound to the commit that passed final verification.
+ALTER TABLE tasks ADD COLUMN verified_sha TEXT;          -- HEAD when final verification last passed
+ALTER TABLE decisions ADD COLUMN reviewed_sha TEXT;      -- copied onto the final_approval decision
