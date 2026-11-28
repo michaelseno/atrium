@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { openDb } from "../../src/server/db/connection";
 import { Repo } from "../../src/server/db/repo";
 
@@ -32,7 +33,27 @@ describe("db", () => {
     const m = repo.getSetting<Record<string, string>>("modelForRole")!;
     expect(m.architect).toBe("opus");
     expect(m.qa).toBe("sonnet");
-    expect(repo.getSetting("guardrails")).toEqual({ windowHours: 5, maxRunsPerWindow: 25, maxRunsPerTaskPerWindow: 10, maxRunsPerWeek: 150, runTimeoutMin: 30 });
+    expect(repo.getSetting("guardrails")).toEqual({ windowHours: 5, maxRunsPerWindow: 25, maxRunsPerTaskPerWindow: 20, maxRunsPerWeek: 150, runTimeoutMin: 30 });
+  });
+
+  it("migration 002 raises the per-task cap only when it is still the default", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-db-"));
+    try {
+      const sql001 = fs.readFileSync(path.join(__dirname, "../../src/server/db/migrations/001_init.sql"), "utf8");
+      for (const [name, value] of [["default", 10], ["custom", 7]] as const) {
+        const file = path.join(dir, `${name}.db`);
+        const raw = new Database(file);
+        raw.exec(sql001);
+        raw.exec("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_version VALUES (1, 'x')");
+        raw.prepare("UPDATE settings SET value_json = json_set(value_json, '$.maxRunsPerTaskPerWindow', ?) WHERE key = 'guardrails'").run(value);
+        raw.close();
+        const repo = new Repo(openDb(file));
+        expect(repo.getSetting<{ maxRunsPerTaskPerWindow: number }>("guardrails")!.maxRunsPerTaskPerWindow).toBe(name === "default" ? 20 : 7);
+        repo.db.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("repo round-trips project, task, subtask, job, run", () => {
@@ -85,7 +106,7 @@ describe("db", () => {
       const before = new Repo(db1).db.prepare("SELECT key, value_json FROM settings ORDER BY key").all();
       db1.close();
       const db2 = openDb(file);
-      expect(db2.prepare("SELECT version FROM schema_version").all()).toEqual([{ version: 1 }]);
+      expect(db2.prepare("SELECT version FROM schema_version").all()).toEqual([{ version: 1 }, { version: 2 }]);
       expect(db2.pragma("journal_mode", { simple: true })).toBe("wal");
       expect(db2.prepare("SELECT key, value_json FROM settings ORDER BY key").all()).toEqual(before);
       db2.close();

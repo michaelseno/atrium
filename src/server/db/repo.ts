@@ -1,7 +1,7 @@
 import { monotonicFactory } from "ulid";
 import type { Db } from "./connection";
 import type {
-  DecisionCard, DecisionRow, JobMode, JobRow, JobStatus, MessageRow, ProjectRow, ProjectSettings,
+  DecisionCard, DecisionRow, JobMode, JobRow, JobSpec, JobStatus, MessageRow, PendingEffectRow, ProjectRow, ProjectSettings,
   Role, RunnerStateRow, RunRow, SnapshotRow, SubtaskRow, SubtaskSpec, SubtaskStage, TaskRow, TaskStage,
 } from "../domain/types";
 
@@ -63,8 +63,17 @@ export class Repo {
     return this.db.prepare("SELECT * FROM tasks WHERE (@a IS NULL OR project_id = @a) AND (@b IS NULL OR stage = @b) ORDER BY id")
       .all({ a: f.projectId ?? null, b: f.stage ?? null }) as TaskRow[];
   }
-  updateTask(id: string, p: { title?: string; stage?: TaskStage; branch?: string | null; worktreePath?: string | null; specMd?: string | null }): void {
-    this.update("tasks", id, { title: "title", stage: "stage", branch: "branch", worktreePath: "worktree_path", specMd: "spec_md" }, p, { updated_at: now() });
+  updateTask(id: string, p: {
+    verifiedSha?: string | null;
+    title?: string; stage?: TaskStage; branch?: string | null; worktreePath?: string | null; specMd?: string | null;
+    agentQuestionsThisStep?: number; readyToLock?: number; warning?: string | null; designPath?: string | null;
+    uiSpecPath?: string | null; qaReportPath?: string | null; specPath?: string | null; prUrl?: string | null;
+  }): void {
+    this.update("tasks", id, {
+      title: "title", stage: "stage", branch: "branch", worktreePath: "worktree_path", specMd: "spec_md",
+      agentQuestionsThisStep: "agent_questions_this_step", readyToLock: "ready_to_lock", warning: "warning",
+      designPath: "design_path", uiSpecPath: "ui_spec_path", qaReportPath: "qa_report_path", specPath: "spec_path", prUrl: "pr_url", verifiedSha: "verified_sha",
+    }, p, { updated_at: now() });
   }
 
   // subtasks
@@ -85,10 +94,10 @@ export class Repo {
   }
 
   // jobs
-  insertJob(i: { taskId?: string | null; subtaskId?: string | null; role: Role; mode: JobMode; input: Record<string, unknown>; runner: string; notBefore?: string | null }): JobRow {
+  insertJob(i: { taskId?: string | null; subtaskId?: string | null; role: Role; mode: JobMode; input: Record<string, unknown>; runner: string; notBefore?: string | null; retryOf?: string | null }): JobRow {
     const id = ulid();
-    this.db.prepare("INSERT INTO jobs(id,task_id,subtask_id,role,mode,input_json,runner,not_before,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-      .run(id, i.taskId ?? null, i.subtaskId ?? null, i.role, i.mode, json(i.input), i.runner, i.notBefore ?? null, now());
+    this.db.prepare("INSERT INTO jobs(id,task_id,subtask_id,role,mode,input_json,runner,not_before,created_at,retry_of) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run(id, i.taskId ?? null, i.subtaskId ?? null, i.role, i.mode, json(i.input), i.runner, i.notBefore ?? null, now(), i.retryOf ?? null);
     return this.getJob(id)!;
   }
   getJob(id: string): JobRow | undefined {
@@ -98,15 +107,18 @@ export class Repo {
     return this.db.prepare("SELECT * FROM jobs WHERE (@a IS NULL OR status = @a) AND (@b IS NULL OR task_id = @b) ORDER BY id")
       .all({ a: f.status ?? null, b: f.taskId ?? null }) as JobRow[];
   }
-  updateJob(id: string, p: { status?: JobStatus; attempts?: number; notBefore?: string | null; waitReason?: string | null; runner?: string }): void {
-    this.update("jobs", id, { status: "status", attempts: "attempts", notBefore: "not_before", waitReason: "wait_reason", runner: "runner" }, p);
+  updateJob(id: string, p: { status?: JobStatus; attempts?: number; notBefore?: string | null; waitReason?: string | null; runner?: string;
+    runId?: string | null; commitSha?: string | null; finishedAt?: string | null }): void {
+    this.update("jobs", id, { status: "status", attempts: "attempts", notBefore: "not_before", waitReason: "wait_reason", runner: "runner",
+      runId: "run_id", commitSha: "commit_sha", finishedAt: "finished_at" }, p);
   }
 
   // runs
-  insertRun(i: { jobId: string; runner: string; promptVersion?: string | null }): RunRow {
+  /** `startedAt` lets the engine use its injected clock (guardrails count runs by started_at). */
+  insertRun(i: { jobId: string; runner: string; promptVersion?: string | null; startedAt?: string; modelRequested?: string | null; policyVersion?: string | null }): RunRow {
     const id = ulid();
-    this.db.prepare("INSERT INTO runs(id,job_id,runner,prompt_version,started_at) VALUES (?,?,?,?,?)")
-      .run(id, i.jobId, i.runner, i.promptVersion ?? null, now());
+    this.db.prepare("INSERT INTO runs(id,job_id,runner,prompt_version,started_at,model_requested,policy_version) VALUES (?,?,?,?,?,?,?)")
+      .run(id, i.jobId, i.runner, i.promptVersion ?? null, i.startedAt ?? now(), i.modelRequested ?? null, i.policyVersion ?? null);
     return this.getRun(id)!;
   }
   getRun(id: string): RunRow | undefined {
@@ -115,8 +127,18 @@ export class Repo {
   listRunsSince(startedAt: string): RunRow[] {
     return this.db.prepare("SELECT * FROM runs WHERE started_at >= ? ORDER BY started_at").all(startedAt) as RunRow[];
   }
-  updateRun(id: string, p: { status?: string; endedAt?: string | null; exitCode?: number | null; rawOutput?: string | null; result?: unknown; usage?: unknown }): void {
-    this.update("runs", id, { status: "status", endedAt: "ended_at", exitCode: "exit_code", rawOutput: "raw_output", result: "result_json", usage: "usage_json" },
+  /** Runs started at or after `startedAt` with their task (for usage guardrails), oldest first. */
+  listRunStartsSince(startedAt: string): { started_at: string; task_id: string | null }[] {
+    return this.db.prepare("SELECT r.started_at, j.task_id FROM runs r JOIN jobs j ON j.id = r.job_id WHERE r.started_at >= ? ORDER BY r.started_at")
+      .all(startedAt) as { started_at: string; task_id: string | null }[];
+  }
+  listRuns(jobId: string): RunRow[] {
+    return this.db.prepare("SELECT * FROM runs WHERE job_id = ? ORDER BY id").all(jobId) as RunRow[];
+  }
+  updateRun(id: string, p: { status?: string; endedAt?: string | null; exitCode?: number | null; rawOutput?: string | null; result?: unknown; usage?: unknown;
+    modelObserved?: string | null; cliVersion?: string | null }): void {
+    this.update("runs", id, { status: "status", endedAt: "ended_at", exitCode: "exit_code", rawOutput: "raw_output", result: "result_json", usage: "usage_json",
+      modelObserved: "model_observed", cliVersion: "cli_version" },
       { ...p, result: p.result === undefined ? undefined : json(p.result), usage: p.usage === undefined ? undefined : json(p.usage) });
   }
 
@@ -132,10 +154,10 @@ export class Repo {
   }
 
   // decisions
-  insertDecision(i: { taskId: string; subtaskId?: string | null; kind: string; card: DecisionCard }): DecisionRow {
+  insertDecision(i: { taskId: string; subtaskId?: string | null; kind: string; card: DecisionCard | { summaryMarkdown: string }; resumeJob?: JobSpec | null; reviewedSha?: string | null }): DecisionRow {
     const id = ulid();
-    this.db.prepare("INSERT INTO decisions(id,task_id,subtask_id,kind,card_json,created_at) VALUES (?,?,?,?,?,?)")
-      .run(id, i.taskId, i.subtaskId ?? null, i.kind, json(i.card), now());
+    this.db.prepare("INSERT INTO decisions(id,task_id,subtask_id,kind,card_json,created_at,resume_job_json,reviewed_sha) VALUES (?,?,?,?,?,?,?,?)")
+      .run(id, i.taskId, i.subtaskId ?? null, i.kind, json(i.card), now(), i.resumeJob ? json(i.resumeJob) : null, i.reviewedSha ?? null);
     return this.getDecision(id)!;
   }
   getDecision(id: string): DecisionRow | undefined {
@@ -159,6 +181,25 @@ export class Repo {
   }
   listSnapshots(taskId: string): SnapshotRow[] {
     return this.db.prepare("SELECT * FROM snapshots WHERE task_id = ? ORDER BY id").all(taskId) as SnapshotRow[];
+  }
+
+  // pending_effects (outbox)
+  insertEffect(i: { taskId: string; jobId?: string | null; payload: unknown }): PendingEffectRow {
+    const id = ulid();
+    this.db.prepare("INSERT INTO pending_effects(id,task_id,job_id,payload_json,created_at) VALUES (?,?,?,?,?)")
+      .run(id, i.taskId, i.jobId ?? null, json(i.payload), now());
+    return this.db.prepare("SELECT * FROM pending_effects WHERE id = ?").get(id) as PendingEffectRow;
+  }
+  listEffects(f: { status?: string; taskId?: string } = {}): PendingEffectRow[] {
+    return this.db.prepare("SELECT * FROM pending_effects WHERE (@a IS NULL OR status = @a) AND (@b IS NULL OR task_id = @b) ORDER BY id")
+      .all({ a: f.status ?? null, b: f.taskId ?? null }) as PendingEffectRow[];
+  }
+  /** Persist progress inside a pending row (chosen file date, a blocked-commit outcome) so a re-run reuses it. */
+  updateEffectPayload(id: string, payload: unknown): void {
+    this.db.prepare("UPDATE pending_effects SET payload_json = ? WHERE id = ?").run(json(payload), id);
+  }
+  finishEffect(id: string, status: "done" | "failed" | "cancelled", error?: string): void {
+    this.db.prepare("UPDATE pending_effects SET status = ?, error = ?, finished_at = ? WHERE id = ?").run(status, error ?? null, now(), id);
   }
 
   // runner_state

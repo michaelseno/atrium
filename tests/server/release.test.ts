@@ -41,7 +41,8 @@ function setup(opts: Opts = {}) {
   const t = repo.insertTask({ projectId: pr.id, title: "T", idea: "i", pipelineId: "p", pipelineVersion: 1 });
   repo.updateTask(t.id, { stage: (opts.stage ?? "releasing") as never, branch, worktreePath: wt });
   if (!opts.noDecision) {
-    const d = repo.insertDecision({ taskId: t.id, kind: "final_approval", card: { title: "x", context: "", options: [], recommendation: "" } });
+    const d = repo.insertDecision({ taskId: t.id, kind: "final_approval", card: { title: "x", context: "", options: [], recommendation: "" },
+      reviewedSha: g(wt, "rev-parse", "HEAD").trim() });
     repo.updateDecision(d.id, { status: "answered", answer: "approve" in opts ? opts.approve : { approved: true }, answeredAt: "now" });
   }
   return { repo, project: toProject(repo.getProject(pr.id)!), task: repo.getTask(t.id)!, origin, branch };
@@ -74,6 +75,39 @@ describe("openPullRequest", () => {
     }
   });
 
+  it("refuses when HEAD moved after review", async () => {
+    const s = setup(); const f = fakeGh();
+    fs.writeFileSync(path.join(s.task.worktree_path!, "late.txt"), "x\n");
+    g(s.task.worktree_path!, "add", "-A"); g(s.task.worktree_path!, "commit", "-q", "-m", "late");
+    await expect(openPullRequest(s.repo, s.project, s.task, prArgs, f.gh)).rejects.toThrow(/reviewed commit/);
+    expect(f.calls).toHaveLength(0);
+    expect(execFileSync("git", ["branch", "--list"], { cwd: s.origin, encoding: "utf8" })).not.toContain("atrium");
+  });
+
+  it("refuses a dirty worktree", async () => {
+    const s = setup(); const f = fakeGh();
+    fs.writeFileSync(path.join(s.task.worktree_path!, "b.txt"), "changed\n");
+    await expect(openPullRequest(s.repo, s.project, s.task, prArgs, f.gh)).rejects.toThrow(/uncommitted/);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("refuses an approval without reviewed_sha, an invalidated one, or one superseded by a newer card", async () => {
+    const card = { title: "x", context: "", options: [], recommendation: "" };
+    const a = setup({ noDecision: true });
+    const d = a.repo.insertDecision({ taskId: a.task.id, kind: "final_approval", card });
+    a.repo.updateDecision(d.id, { status: "answered", answer: { approved: true }, answeredAt: "now" });
+    await expect(openPullRequest(a.repo, a.project, a.task, prArgs, fakeGh().gh)).rejects.toThrow(/approv/i);
+
+    const b = setup();
+    const old = b.repo.listDecisions({ taskId: b.task.id })[0]!;
+    b.repo.updateDecision(old.id, { status: "invalidated" });
+    await expect(openPullRequest(b.repo, b.project, b.task, prArgs, fakeGh().gh)).rejects.toThrow(/approv/i);
+
+    const c = setup(); // approved earlier, then a newer card (after a send-back) is still open
+    c.repo.insertDecision({ taskId: c.task.id, kind: "final_approval", card, reviewedSha: old.reviewed_sha });
+    await expect(openPullRequest(c.repo, c.project, c.task, prArgs, fakeGh().gh)).rejects.toThrow(/approv/i);
+  });
+
   it("refuses an unanswered decision", async () => {
     const s = setup({ noDecision: true });
     s.repo.insertDecision({ taskId: s.task.id, kind: "final_approval", card: { title: "x", context: "", options: [], recommendation: "" } });
@@ -95,6 +129,27 @@ describe("openPullRequest", () => {
     expect(fs.existsSync(f.bodyFile())).toBe(false);
   });
 
+  it("push runs with hooks disabled (pre-push from .git/hooks or core.hooksPath never fires)", async () => {
+    const s = setup(); const f = fakeGh();
+    const marker = path.join(tmp, `marker${n++}`);
+    const hooksDir = path.join(s.task.worktree_path!, ".husky");
+    fs.mkdirSync(hooksDir);
+    const commonHooks = g(s.task.worktree_path!, "rev-parse", "--git-common-dir").trim();
+    for (const dir of [hooksDir, path.join(path.resolve(s.task.worktree_path!, commonHooks), "hooks")]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "pre-push"), `#!/bin/sh\nenv >> "${marker}"\n`, { mode: 0o755 });
+    }
+    g(s.task.worktree_path!, "config", "core.hooksPath", ".husky");
+    // .husky is untracked in the worktree: commit it so the worktree is clean and HEAD is reviewed
+    g(s.task.worktree_path!, "add", "-A"); g(s.task.worktree_path!, "commit", "-q", "-m", "husky");
+    const head = g(s.task.worktree_path!, "rev-parse", "HEAD").trim();
+    s.repo.db.prepare("UPDATE decisions SET reviewed_sha = ? WHERE task_id = ?").run(head, s.task.id);
+    const r = await openPullRequest(s.repo, s.project, s.task, prArgs, f.gh);
+    expect(r.url).toBe(URL);
+    expect(g(s.origin, "rev-parse", `refs/heads/${s.branch}`).trim()).toBe(head);
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
   it("returns existing PR instead of duplicating", async () => {
     const s = setup(); const f = fakeGh(JSON.stringify([{ url: "https://github.com/me/app/pull/3" }]));
     const r = await openPullRequest(s.repo, s.project, s.task, prArgs, f.gh);
@@ -113,7 +168,7 @@ describe("openPullRequest", () => {
     const old = process.env.PATH; process.env.PATH = `${shimDir}:${old}`;
     try { await openPullRequest(s.repo, s.project, s.task, prArgs, f.gh); } finally { process.env.PATH = old; }
     const pushes = fs.readFileSync(log, "utf8").split("\n").filter((l) => /(^| )push( |$)/.test(l));
-    expect(pushes).toEqual([`push -u origin ${s.branch}`]);
+    expect(pushes).toEqual([`-c core.hooksPath=/dev/null push -u origin ${s.branch}`]);
     for (const l of pushes) expect(l).not.toMatch(/--force|--force-with-lease| -f\b/);
   });
 

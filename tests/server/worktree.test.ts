@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import type { Project } from "../../src/server/projects/registry";
 import type { ProjectSettings } from "../../src/server/domain/types";
 import { createTaskWorktree, guardedCommit, runVerification, writeSpec } from "../../src/server/git/worktree";
+import { commitDoc } from "../../src/server/engine/sideEffects";
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atrium-wt-")));
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -137,6 +138,20 @@ describe("guardedCommit", () => {
 });
 
 describe("runVerification", () => {
+  it("project commands get an allow-listed env: canaries absent, declared names pass", async () => {
+    const wt = await wtFor();
+    process.env.AWS_SECRET_ACCESS_KEY = "canary-aws"; process.env.GH_TOKEN = "canary-gh"; process.env.PROJECT_DB_URL = "declared";
+    try {
+      const r = await runVerification(wt.path, { ...settings, env: ["PROJECT_DB_URL"], commands: { test: "env" } });
+      expect(r.passed).toBe(true);
+      expect(r.output).not.toContain("canary-aws");
+      expect(r.output).not.toContain("canary-gh");
+      expect(r.output).toContain("PROJECT_DB_URL=declared");
+      expect(r.output).toMatch(/^PATH=/m);
+    } finally {
+      delete process.env.AWS_SECRET_ACCESS_KEY; delete process.env.GH_TOKEN; delete process.env.PROJECT_DB_URL;
+    }
+  });
   it("passes when test passes", async () => {
     const wt = await wtFor();
     const r = await runVerification(wt.path, { ...settings, commands: { test: "echo fine", lint: "echo linted" } });
@@ -161,6 +176,43 @@ describe("runVerification", () => {
     const r = await runVerification(wt.path, { ...settings, commands: { test: "sleep 30" } }, { timeoutMs: 200 });
     expect(r.passed).toBe(false);
     expect(r.output).toMatch(/timed out/i);
+  });
+});
+
+describe("git hooks are disabled for engine git operations (R10)", () => {
+  const HOOKS = ["pre-commit", "commit-msg", "post-commit", "post-checkout", "prepare-commit-msg"];
+  function hook(dir: string, marker: string) {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const h of HOOKS) fs.writeFileSync(path.join(dir, h), `#!/bin/sh\nenv >> "${marker}"\necho ${h} >> "${marker}"\n`, { mode: 0o755 });
+  }
+
+  it("repo hooks (.git/hooks) never run: worktree add, guardedCommit, commitDoc, writeSpec", async () => {
+    const { project, owner } = mkProject();
+    const marker = path.join(tmp, `marker${n++}`);
+    hook(path.join(owner, ".git", "hooks"), marker);
+    process.env.GH_TOKEN = "canary-gh";
+    try {
+      const wt = await createTaskWorktree(project, task, path.join(tmp, "data" + n++));
+      fs.writeFileSync(path.join(wt.path, "a.txt"), "a\n");
+      expect(await guardedCommit(wt.path, settings, "work")).toEqual({ committed: true, blocked: [] });
+      expect(await commitDoc(wt.path, "docs/qa/r.md", "# r", "doc")).toBe(true);
+      await writeSpec(wt.path, "login", "# s\n");
+      expect(g(wt.path, "log", "--format=%s", "-3").trim().split("\n")).toHaveLength(3);
+    } finally { delete process.env.GH_TOKEN; }
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  it("a tracked core.hooksPath (.husky-style) that agents can edit never runs", async () => {
+    const { project, owner } = mkProject();
+    g(owner, "config", "core.hooksPath", ".husky");
+    const wt = await createTaskWorktree(project, task, path.join(tmp, "data" + n++));
+    const marker = path.join(tmp, `marker${n++}`);
+    hook(path.join(wt.path, ".husky"), marker); // agent-written hook files inside the worktree
+    fs.writeFileSync(path.join(wt.path, "b.txt"), "b\n");
+    expect((await guardedCommit(wt.path, settings, "work")).committed).toBe(true);
+    await commitDoc(wt.path, "docs/qa/r.md", "# r", "doc");
+    await writeSpec(wt.path, "husky", "# s\n");
+    expect(fs.existsSync(marker)).toBe(false);
   });
 });
 

@@ -81,7 +81,7 @@ export async function buildSnapshot(project: Project, opts: { gh?: GhExec; taskT
     timer = setTimeout(() => resolve({ code: 1, stderr: "fetch timed out", stdout: "" }), FETCH_TIMEOUT_MS);
   });
   const fetch = await Promise.race([
-    git(cwd, ["fetch", "--quiet", "origin"]).catch((e: Error) => ({ code: 1, stderr: e.message, stdout: "" })),
+    git(cwd, ["fetch", "--quiet", "origin"], { env: "inherit" }).catch((e: Error) => ({ code: 1, stderr: e.message, stdout: "" })),
     timeout,
   ]);
   clearTimeout(timer);
