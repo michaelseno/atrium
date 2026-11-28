@@ -9,19 +9,15 @@
  * - A job result is applied only while its job row is still `running` with the same run id
  *   (superseded / recovered runs are dropped).
  */
-import fs from "node:fs";
-import path from "node:path";
 import type { Repo } from "../db/repo";
 import type { EventBus } from "../events/bus";
 import type { AgentResult, JobRow, PendingEffectRow, Role, TaskRow } from "../domain/types";
 import type { Runner, RunOutcome } from "../runners/types";
 import { nextBackoff } from "../runners/limits";
-import { loadAgents, resolveTools, type AgentDef } from "../agents/loader";
-import { buildPrompt } from "../agents/prompt";
+import { loadAgents, type AgentDef } from "../agents/loader";
 import { parseResult } from "../agents/result";
-import { defaultGh, summarizeSnapshot, type GhExec, type Snapshot } from "../context/snapshot";
+import { defaultGh, type GhExec } from "../context/snapshot";
 import { guardedCommit, runVerification } from "../git/worktree";
-import { toProject } from "../projects/registry";
 import { loadPipeline, type PipelineDef } from "../pipelines/schema";
 import { loadSettings, policyVersion, resolvePaths } from "../config";
 import { transition, type EngineEvent, type Transition } from "./machine";
@@ -30,6 +26,7 @@ import {
   type CommitFn, type EffectsCtx, type Feedback, type VerifyFn,
 } from "./effects";
 import { executeSideEffects } from "./sideEffects";
+import { buildRunRequest } from "./runRequest";
 import { agentActivity, checkGuardrails, type AgentActivity } from "./usage";
 
 export { agentActivity, checkGuardrails } from "./usage";
@@ -63,7 +60,6 @@ interface DispatchOpts {
   effectId?: string;
 }
 
-const MAX_UI_SPEC = 40_000;
 
 export class Engine {
   private readonly repo: Repo;
@@ -299,35 +295,9 @@ export class Engine {
   private async invokeRunner(job: JobRow, def: AgentDef | undefined): Promise<RunOutcome> {
     try {
       if (!def) return { kind: "error", message: `no agent definition for role ${job.role}`, raw: "" };
-      const task = this.repo.getTask(job.task_id!)!;
-      const project = toProject(this.repo.getProject(task.project_id)!);
-      const settings = loadSettings(this.repo);
-      const subtask = job.subtask_id ? this.repo.getSubtask(job.subtask_id) : undefined;
-      const spec = jobRef(job);
-      const input = { ...spec.input };
-      if ((job.role === "dev-frontend" || job.role === "design-reviewer") && task.ui_spec_path && task.worktree_path) {
-        try { input.uiSpec = fs.readFileSync(path.join(task.worktree_path, task.ui_spec_path), "utf8").slice(0, MAX_UI_SPEC); } catch { /* missing doc */ }
-      }
-      const snaps = this.repo.listSnapshots(task.id);
-      const last = snaps[snaps.length - 1];
-      const snapshotSummary = last ? summarizeSnapshot(JSON.parse(last.json) as Snapshot) : "(no repository snapshot yet)";
-      const messages = this.repo.listMessages(task.id)
-        .filter((m) => (job.subtask_id ? m.subtask_id === job.subtask_id : m.subtask_id === null)).slice(-50);
-      const prompt = buildPrompt(def, {
-        job: { ...spec, input }, task, ...(subtask ? { subtask } : {}), snapshotSummary, messages,
-        projectInstructionsNote: "The project's own CLAUDE.md / AGENTS.md (in the repository snapshot) governs code conventions only.",
-      });
-      let cwd = task.worktree_path && fs.existsSync(task.worktree_path) ? task.worktree_path : null;
-      if (!cwd) {
-        if (def.access === "write") return { kind: "error", message: "task has no worktree for a write role", raw: "" };
-        cwd = project.path; // read-only roles before the worktree exists (refinement)
-      }
-      const tools = resolveTools(def, project.settings);
-      return await this.runner.run({
-        system: prompt.system, user: prompt.user, cwd, allowedTools: tools.allowed, disallowedTools: tools.disallowed,
-        timeoutMs: settings.guardrails.runTimeoutMin * 60_000, model: settings.modelFor(job.role),
-        ...(project.settings.env?.length ? { projectEnv: project.settings.env } : {}),
-      });
+      const req = buildRunRequest(this.repo, job, def);
+      if ("error" in req) return { kind: "error", message: req.error, raw: "" };
+      return await this.runner.run(req);
     } catch (e) {
       return { kind: "error", message: `runner failed: ${(e as Error).message}`, raw: "" };
     }

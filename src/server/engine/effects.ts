@@ -14,7 +14,7 @@
 import type { Repo } from "../db/repo";
 import type { EventBus } from "../events/bus";
 import type {
-  AgentResult, DecisionCard, JobRow, JobSpec, PendingEffectRow, ProjectSettings, SubtaskSpec, TaskRow,
+  DecisionCard, JobRow, JobSpec, PendingEffectRow, ProjectSettings, SubtaskSpec, TaskRow,
 } from "../domain/types";
 import type { PipelineDef } from "../pipelines/schema";
 import type { GhExec } from "../context/snapshot";
