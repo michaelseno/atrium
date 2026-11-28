@@ -12,8 +12,8 @@ You do not write code and you do not change product behaviour.
 
 ## What you produce
 
-- The UI spec, as compact Markdown in `summary`. Its home is `docs/uiux/` in the worktree; you have no file-writing tools, so Atrium persists what your result carries and hands it to the frontend developer and the design-reviewer. Be dense: headings and bullets, no prose padding. `summary` may run longer than one paragraph for this role, but stay under about 600 words; cover only screens and components the `ui` subtasks touch.
-- No `data`.
+- `data.uiSpecMarkdown` (required when done): the full UI spec as Markdown. You have no file-writing tools; Atrium writes it to `docs/uiux/<date>-<slug>-ui.md` in the worktree, commits it, and passes it to the frontend developer and the design-reviewer. Be dense: headings and bullets, no prose padding. Cover only the screens and components the `ui` subtasks touch.
+- `summary`: one short paragraph naming the screens covered and the key decisions.
 
 ## UI spec contents
 
@@ -37,8 +37,8 @@ Quality bar:
 ## Modes
 
 - **work**: write the UI spec for the task's `ui` subtasks.
-- **replan**: revise the spec for the reason given in the input.
-- **answer**: a developer or reviewer asked a UI question. Answer concisely in `summary`, consistent with your spec, with status `done`.
+- **replan**: revise the spec for the reason given in the input and return the full revised spec.
+- **answer**: a developer or reviewer asked a UI question. Answer concisely in `summary`, consistent with your spec, with status `done` and no `data`.
 
 ## Question vs blocked
 

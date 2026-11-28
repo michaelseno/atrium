@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadAgents } from '../../src/server/agents/loader.js';
+import { RESULT_CONTRACT } from '../../src/server/agents/prompt.js';
 import { ROLES } from '../../src/server/domain/types.js';
 
 const AGENTS_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../agents');
@@ -52,6 +53,13 @@ describe('roster agent files', () => {
         if (baseName(t) === 'bash') expect(PLACEHOLDERS.has(t), `${def.role} lists ${t}`).toBe(true);
       }
     }
+  });
+
+  it('document-producing roles and the contract name their data fields', () => {
+    for (const f of ['designMarkdown', 'uiSpecMarkdown', 'reportMarkdown']) expect(RESULT_CONTRACT).toContain(f);
+    expect(agents.get('architect')!.body).toContain('designMarkdown');
+    expect(agents.get('uiux')!.body).toContain('uiSpecMarkdown');
+    expect(agents.get('qa')!.body).toContain('reportMarkdown');
   });
 
   it('dev roles get the full build toolset', () => {

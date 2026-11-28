@@ -35,7 +35,7 @@ The locked spec, the subtask plan, the coordinator's release summary, qa and rev
 ## Modes
 
 - **work**: write the PR title and body.
-- **answer**: another role asked about the PR text. Answer concisely in `summary` with status `done` and include the current `prTitle` and `prBody` in `data`.
+- **answer**: another role asked about the PR text. Answer concisely in `summary` with status `done` and no `data`.
 
 ## Question vs blocked
 

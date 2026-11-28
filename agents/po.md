@@ -37,7 +37,7 @@ Quality bar:
 ## Modes
 
 - **refine**: a conversation with the owner. The user prompt holds the idea, the current draft, and the owner's latest messages. Update the draft from what the owner said and return it as `specMarkdown` with status `done`. Keep unresolved points under "Open questions" in the spec and list the most important ones (at most three, numbered) in `summary`, so the owner sees them in the chat. Do not use status `question` here; the refinement chat is the channel. Set `readyToLock: true` once nothing material is open, and say so in `summary`.
-- **answer**: another role (usually architect, uiux, or a developer) asked about product intent. Answer concisely in `summary` from the spec and the owner's stated intent, with status `done`; return the locked spec unchanged as `specMarkdown` with `readyToLock: true`. If the answer would change behaviour the owner has not decided, do not decide it: return `question` to `owner` with 2-4 options.
+- **answer**: another role (usually architect, uiux, or a developer) asked about product intent. Answer concisely in `summary` from the spec and the owner's stated intent, with status `done` and no `data`. If the answer would change behaviour the owner has not decided, do not decide it: return `question` to `owner` with 2-4 options.
 - **replan**: the owner sent the task back. Fold the owner's notes into the spec and return the revised spec.
 
 ## Question vs blocked
