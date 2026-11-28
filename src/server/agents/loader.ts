@@ -1,0 +1,81 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { parse as parseYaml } from 'yaml';
+import { ROLES, type Role, type ProjectSettings } from '../domain/types.js';
+
+export interface AgentDef {
+  role: Role;
+  access: 'read_only' | 'write';
+  tools: string[];
+  body: string;
+  /** sha256 of the whole file, first 12 hex chars */
+  version: string;
+}
+
+const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/;
+
+export function parseAgentFile(raw: string, label = 'agent file'): AgentDef {
+  const m = FRONTMATTER.exec(raw);
+  if (!m) throw new Error(`${label}: missing frontmatter`);
+  const fm = parseYaml(m[1]!) as Record<string, unknown> | null;
+  if (!fm || typeof fm !== 'object') throw new Error(`${label}: invalid frontmatter`);
+  const role = fm.role;
+  if (typeof role !== 'string' || !(ROLES as readonly string[]).includes(role)) {
+    throw new Error(`${label}: unknown role ${String(role)}`);
+  }
+  const access = fm.access;
+  if (access !== 'read_only' && access !== 'write') throw new Error(`${label}: access must be read_only or write`);
+  const tools = fm.tools ?? [];
+  if (!Array.isArray(tools) || tools.some((t) => typeof t !== 'string')) {
+    throw new Error(`${label}: tools must be a list of strings`);
+  }
+  return {
+    role: role as Role,
+    access,
+    tools: tools as string[],
+    body: m[2]!.trim(),
+    version: createHash('sha256').update(raw).digest('hex').slice(0, 12),
+  };
+}
+
+export function loadAgents(dir = 'agents'): Map<Role, AgentDef> {
+  const out = new Map<Role, AgentDef>();
+  for (const f of readdirSync(dir).filter((n) => n.endsWith('.md')).sort()) {
+    const raw = readFileSync(join(dir, f), 'utf8');
+    if (!FRONTMATTER.test(raw)) continue; // non-agent docs (e.g. README.md, CREDITS.md)
+    const def = parseAgentFile(raw, f);
+    if (out.has(def.role)) throw new Error(`duplicate agent role ${def.role} in ${f}`);
+    out.set(def.role, def);
+  }
+  return out;
+}
+
+const PLACEHOLDERS: Record<string, keyof ProjectSettings['commands']> = {
+  'Bash(project:test)': 'test',
+  'Bash(project:lint)': 'lint',
+  'Bash(project:setup)': 'setup',
+};
+
+const ALWAYS_DISALLOWED = [
+  'Bash(git push:*)', 'Bash(git commit:*)', 'Bash(git reset:*)', 'Bash(git checkout:*)', 'Bash(gh:*)', 'WebFetch',
+];
+
+export function resolveTools(def: AgentDef, s: ProjectSettings): { allowed: string[]; disallowed: string[] } {
+  const allowed: string[] = [];
+  for (const t of def.tools) {
+    if (def.access === 'read_only' && (t === 'Edit' || t === 'Write' || /^(Edit|Write)\(/.test(t))) continue;
+    const key = PLACEHOLDERS[t];
+    if (key) {
+      const cmd = s.commands[key];
+      if (cmd) allowed.push(`Bash(${cmd}:*)`);
+      continue;
+    }
+    if (t.startsWith('Bash(project:')) continue; // unknown placeholder: never pass through verbatim
+    allowed.push(t);
+  }
+  const disallowed: string[] = [];
+  for (const g of s.deniedPaths) disallowed.push(`Read(${g})`, `Edit(${g})`, `Write(${g})`);
+  disallowed.push(...ALWAYS_DISALLOWED);
+  return { allowed: [...new Set(allowed)], disallowed };
+}
