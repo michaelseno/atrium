@@ -1,0 +1,17 @@
+{ "id": "sdlc", "version": 2,
+  "task": [
+    { "stage": "refining",          "role": "po",        "mode": "refine", "gate": "owner_lock", "next": "planning" },
+    { "stage": "planning",          "steps": [{ "role": "architect" }, { "role": "uiux", "when": "anySubtaskTag:ui" }],
+      "produces": "subtasks", "next": "building" },
+    { "stage": "building",          "subtasks": true, "next": "final_review" },
+    { "stage": "final_review",      "steps": [{ "role": "qa", "mode": "final" }, { "role": "quality-reviewer" }, { "role": "release-manager" }],
+      "verify": true, "next": "awaiting_approval" },
+    { "stage": "awaiting_approval", "gate": "owner_approval", "summaryRole": "coordinator", "next": "releasing", "sendBackTo": "planning" },
+    { "stage": "releasing",         "openPr": true, "next": "pr_opened" } ],
+  "subtask": { "steps": [
+      { "role": "dev-{area}", "commit": true },
+      { "role": "design-reviewer",   "when": "tag:ui" },
+      { "role": "security-reviewer", "when": "tag:security" },
+      { "role": "qa", "verify": true } ],
+    "maxLoops": 3 },
+  "escalation": { "role": "coordinator", "maxAgentQuestionsPerStep": 1 } }
