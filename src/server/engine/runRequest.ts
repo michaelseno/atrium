@@ -3,6 +3,7 @@
  * tools, cwd, model and timeout from settings. Split out of scheduler.ts by responsibility.
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Repo } from "../db/repo";
 import type { JobRow } from "../domain/types";
@@ -41,7 +42,8 @@ export function buildRunRequest(repo: Repo, job: JobRow, def: AgentDef): RunRequ
   let cwd = task.worktree_path && fs.existsSync(task.worktree_path) ? task.worktree_path : null;
   if (!cwd) {
     if (def.access === "write") return { error: "task has no worktree for a write role" };
-    cwd = project.path; // read-only roles before the worktree exists (refinement)
+    // I1: never the owner's checkout. Without a worktree a read-only role gets an empty directory.
+    cwd = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-empty-"));
   }
   const tools = resolveTools(def, project.settings);
   return {

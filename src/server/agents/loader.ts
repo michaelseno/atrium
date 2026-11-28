@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { ROLES, type Role, type ProjectSettings } from '../domain/types.js';
+import { deniedGlobs } from '../projects/registry.js';
 
 export interface AgentDef {
   role: Role;
@@ -78,7 +79,7 @@ export function resolveTools(def: AgentDef, s: ProjectSettings): { allowed: stri
     allowed.push(t);
   }
   const disallowed: string[] = [];
-  for (const g of s.deniedPaths) disallowed.push(`Read(${g})`, `Edit(${g})`, `Write(${g})`);
+  for (const g of deniedGlobs(s)) disallowed.push(`Read(${g})`, `Edit(${g})`, `Write(${g})`);
   if (def.access === 'read_only') disallowed.push('Edit', 'Write', 'MultiEdit', 'NotebookEdit');
   disallowed.push(...ALWAYS_DISALLOWED);
   return { allowed: [...new Set(allowed)], disallowed };

@@ -3,7 +3,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import picomatch from "picomatch";
 import type { ProjectSettings } from "../domain/types";
-import type { Project } from "../projects/registry";
+import { deniedGlobs, type Project } from "../projects/registry";
 import { git } from "./git";
 import { buildChildEnv } from "../runners/env";
 
@@ -195,7 +195,7 @@ export async function guardedCommit(
   message: string,
 ): Promise<{ committed: boolean; blocked: string[] }> {
   // nocase: macOS filesystems are case-insensitive, so `.ENV` is the same file as `.env`.
-  const isDenied = picomatch(s.deniedPaths, { dot: true, nocase: true });
+  const isDenied = picomatch(deniedGlobs(s), { dot: true, nocase: true });
   const realRoot = fs.realpathSync(wt);
   const entries = parseStatus(await mustGit(wt, ["status", "--porcelain", "-z", "--untracked-files=all"]));
   if (entries.length === 0) return { committed: false, blocked: [] };

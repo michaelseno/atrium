@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import { execFileSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
 import { openDb } from "../../src/server/db/connection";
@@ -48,8 +49,14 @@ function setup(o: { port?: number; devOrigins?: string[]; isReady?: () => boolea
   engines.push(engine);
   const app = buildServer({ repo, bus, engine, port: o.port ?? PORT, token: TOKEN, webDir, devOrigins: o.devOrigins ?? [], heartbeatMs: 50, ...(o.isReady ? { isReady: o.isReady } : {}) });
   apps.push(app);
+  // A real repo: the first refinement message creates the task worktree (I1).
+  const projPath = path.join(tmp, `proj-${Math.random()}`);
+  fs.mkdirSync(projPath);
+  const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: projPath, stdio: "ignore" });
+  g("init", "-q", "-b", "main");
+  g("commit", "-q", "--allow-empty", "-m", "init");
   const project = repo.insertProject({
-    name: "app", path: path.join(tmp, `proj-${Math.random()}`), githubRepo: null,
+    name: "app", path: projPath, githubRepo: null,
     settings: { commands: { test: "true" }, deniedPaths: [], defaultBranch: "main" },
   });
   return { repo, bus, engine, app, project };

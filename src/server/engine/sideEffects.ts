@@ -11,7 +11,7 @@ import { buildSnapshot } from "../context/snapshot";
 import { git } from "../git/git";
 import { createTaskWorktree, identityArgs, writeSpec } from "../git/worktree";
 import { openPullRequest } from "../release/release";
-import { toProject } from "../projects/registry";
+import { deniedGlobs, toProject } from "../projects/registry";
 import type { EngineEvent } from "./machine";
 import { applicableSteps } from "./subtasks";
 import { dateOf, isCrash, jobRef, slugOf, stripId, type EffectsCtx, type Feedback, type SideEffects } from "./effects";
@@ -78,7 +78,7 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
     const { task, project } = projectOf();
     const wt = requireWorktree(task);
     const rel = `${DOC_DIR[d.kind]}/${dateOf(ctx.now())}-${slugOf(task.title)}-${DOC_SUFFIX[d.kind]}.md`;
-    if (picomatch(project.settings.deniedPaths, { dot: true, nocase: true })(rel)) {
+    if (picomatch(deniedGlobs(project.settings), { dot: true, nocase: true })(rel)) {
       bus.append(taskId, "warning", { message: `doc ${rel} matches a denied path; not written` });
       continue;
     }

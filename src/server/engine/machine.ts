@@ -503,7 +503,9 @@ function transitionInner(state: TaskState, event: EngineEvent, p: PipelineDef): 
   switch (event.type) {
     case "owner_message":
       if (state.stage !== "refining") return fail(`owner_message is only accepted in refining (stage ${state.stage})`);
-      return merge(none(), { jobs: [mkJob(refiningRole(p), "refine", { ownerMessage: event.text })] });
+      // I1: no agent ever runs in the owner's checkout. The task worktree is created (idempotently)
+      // with the first refinement message, before the po job can start (the outbox row runs first).
+      return merge(none(), { jobs: [mkJob(refiningRole(p), "refine", { ownerMessage: event.text })], ensureWorktree: true });
 
     case "owner_locked": {
       const def = stageDef(p, state.stage);

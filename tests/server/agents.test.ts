@@ -58,6 +58,14 @@ describe('resolveTools', () => {
     expect(allowed).toEqual(['Read', 'Grep', 'Bash(uv run pytest -q:*)']);
     for (const t of ['Edit', 'Write', 'MultiEdit', 'NotebookEdit']) expect(disallowed).toContain(t);
   });
+  it('always denies Claude Code config paths even when the project list predates them (I1)', () => {
+    const def = loadAgents(FIX).get('dev-backend')!;
+    const { disallowed } = resolveTools(def, { ...rcp, deniedPaths: [] });
+    for (const g of ['.claude/**', '**/.claude/**', '.mcp.json', '**/.mcp.json', '.env*']) {
+      expect(disallowed).toContain(`Edit(${g})`);
+      expect(disallowed).toContain(`Write(${g})`);
+    }
+  });
   it('omits placeholders for unset commands', () => {
     const def = loadAgents(FIX).get('dev-backend')!;
     const { allowed } = resolveTools(def, { ...rcp, commands: { test: 't' } });

@@ -161,6 +161,8 @@ describe("Engine", () => {
     expect(runner.calls.find((c) => c.role === "design-reviewer")!.user).toContain("UI SPEC MARKER");
     // write roles ran in the task worktree, never the owner's checkout
     expect(runner.calls.find((c) => c.role === "dev-backend")!.cwd).toBe(t.worktree_path);
+    // I1: refinement (read-only po) runs in the task worktree too, created with the first message.
+    expect(runner.calls.find((c) => c.role === "po")!.cwd).toBe(t.worktree_path);
 
     const ev = types(repo, task.id);
     expect(ev.filter((e) => e.type === "stage_changed").map((e) => JSON.parse(e.payload_json).to))

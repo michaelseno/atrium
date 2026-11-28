@@ -106,11 +106,12 @@ describe("e2e lifecycle", () => {
       "po/refine", "po/refine", "architect/work", "coordinator/summarize_blocker", "architect/work",
       "dev-backend/work", "qa/work", "qa/final", "quality-reviewer/work", "coordinator/release_summary", "release-manager/work",
     ]);
-    // Refinement (read-only po, before the worktree exists) runs in the owner's checkout; every later
-    // agent runs in the task worktree. All with the ADR-001 isolation flag and only the allow-listed env.
+    // Every agent, refinement (po) included, runs in the task worktree, never in the owner's checkout
+    // (I1). All with no settings sources (ADR-001) and only the allow-listed env.
     for (const c of w.calls()) {
-      expect(c.cwd).toBe(c.role === "po" ? fs.realpathSync(w.proj) : fs.realpathSync(t.worktreePath));
-      expect(c.settingSources).toBe("project,local");
+      expect(c.cwd).toBe(fs.realpathSync(t.worktreePath));
+      expect(c.cwd).not.toBe(fs.realpathSync(w.proj));
+      expect(c.settingSources).toBe("");
       expect(c.hasApiKey).toBe(false);
       expect(c.configDir).toBeNull();
       // (macOS adds __CF_USER_TEXT_ENCODING to every process itself; it is not inherited.)

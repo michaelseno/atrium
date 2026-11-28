@@ -20,6 +20,16 @@ export interface ClaudeCliOptions {
 
 const KILL_GRACE_MS = 5000;
 
+/**
+ * Setting sources loaded by agent runs: none (ADR-001, re-spiked 2026-11-28). Excludes user, project and
+ * local settings, so neither ~/.claude nor the target repo's tracked `.claude/settings.json` /
+ * `.claude/settings.local.json` can inject hooks, permissions.allow rules, env or apiKeyHelper. The CLI
+ * accepts the empty value (verified on v2.1.332).
+ */
+export const AGENT_SETTING_SOURCES = "";
+/** Atrium-owned settings for every agent run: hooks off; no env, no permissions.allow, nothing else. */
+export const AGENT_SETTINGS = JSON.stringify({ disableAllHooks: true });
+
 
 /**
  * Runs `claude -p`. Never uses --bare and never forwards ANTHROPIC_API_KEY,
@@ -62,14 +72,13 @@ export class ClaudeCliRunner implements Runner {
       "--allowedTools", req.allowedTools.join(","),
       "--disallowedTools", req.disallowedTools.join(","),
       "--strict-mcp-config",
+      // Both isolation modes: no settings files at all, only Atrium's own (I1).
+      "--setting-sources", AGENT_SETTING_SOURCES,
+      "--settings", AGENT_SETTINGS,
     ];
     // Allow-list only (never ANTHROPIC_API_KEY / CLAUDE_CONFIG_DIR from the parent).
     const env = buildChildEnv([...(this.opts.passEnv ?? []), ...(req.projectEnv ?? [])]);
-    if (this.opts.isolation === "setting-sources") {
-      args.push("--setting-sources", "project,local");
-    } else {
-      env.CLAUDE_CONFIG_DIR = this.opts.configDir;
-    }
+    if (this.opts.isolation === "config-dir") env.CLAUDE_CONFIG_DIR = this.opts.configDir;
 
     const started = Date.now();
     return new Promise<RunOutcome>((resolve) => {

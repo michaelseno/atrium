@@ -74,7 +74,7 @@ Fill from the task's timeline, or `sqlite3 data/atrium.db "SELECT j.role, j.mode
 
 ### 3.4 Global CLAUDE.md stayed excluded
 
-- [ ] Every run's argv has `--setting-sources project,local --strict-mcp-config` and no `--bare`. Check the process list during a run: `ps -axo args | grep -- '-p --output-format json'`.
+- [ ] Every run's argv has `--setting-sources  --settings {"disableAllHooks":true}` (an empty sources value, ADR-001 spike 2), `--strict-mcp-config` and no `--bare`, and its cwd is the task worktree (never the RCP checkout). Check the process list during a run: `ps -axo args | grep -- '-p --output-format json'`.
 - [ ] No run output mentions content that only exists in `~/.claude/CLAUDE.md` (for example the "HITL validation successful" phrase or the global SDLC agent names) unless the RCP repo's own instructions contain it.
 - [ ] `~/.claude` and `~/.codex` unchanged by Atrium. Compare before and after: `find ~/.claude ~/.codex -newer /tmp/atrium-smoke-start -not -path '*/projects/*' -not -path '*/todos/*' -not -path '*/statsig/*'`. The CLI's own session files may change; a changed CLAUDE.md, settings.json or agents/ may not.
 

@@ -13,7 +13,22 @@ export class DuplicateProjectError extends Error {
 
 export interface Project extends Omit<ProjectRow, "settings_json"> { settings: ProjectSettings }
 
-export const ALWAYS_DENIED = [".env*", "**/.env*", ".claude/settings.local.json"];
+/**
+ * Denied for every project (Read/Edit/Write tool denies and the commit guard), on top of the
+ * project's own `deniedPaths`. `.claude/**` and `.mcp.json` (I1): agents must not plant Claude Code
+ * settings, hooks or MCP servers in the branch the owner will later open interactively.
+ */
+export const ALWAYS_DENIED = [
+  ".env*", "**/.env*", ".claude/settings.local.json", ".claude/**", "**/.claude/**", ".mcp.json", "**/.mcp.json",
+];
+
+/**
+ * The globs actually enforced: ALWAYS_DENIED plus the project's list. Applied at use time, so
+ * projects registered before an ALWAYS_DENIED entry was added are covered too.
+ */
+export function deniedGlobs(s: Pick<ProjectSettings, "deniedPaths">): string[] {
+  return [...new Set([...ALWAYS_DENIED, ...(s.deniedPaths ?? [])])];
+}
 
 export function toProject(row: ProjectRow): Project {
   const { settings_json, ...rest } = row;

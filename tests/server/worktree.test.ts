@@ -99,6 +99,20 @@ describe("guardedCommit", () => {
     expect(fs.existsSync(path.join(wt.path, "src/a.ts"))).toBe(true); // allowed work kept for retry
   });
 
+  it("blocks Claude Code settings and MCP config even if the project list omits them (I1)", async () => {
+    const wt = await wtFor();
+    fs.mkdirSync(path.join(wt.path, ".claude"));
+    fs.writeFileSync(path.join(wt.path, ".claude/settings.json"), '{"hooks":{}}\n');
+    fs.mkdirSync(path.join(wt.path, "pkg/.claude"), { recursive: true });
+    fs.writeFileSync(path.join(wt.path, "pkg/.claude/agents.json"), "{}\n");
+    fs.writeFileSync(path.join(wt.path, ".mcp.json"), "{}\n");
+    fs.writeFileSync(path.join(wt.path, "ok.txt"), "ok\n");
+    const r = await guardedCommit(wt.path, { ...settings, deniedPaths: [] }, "work");
+    expect(r).toEqual({ committed: false, blocked: [".claude/settings.json", ".mcp.json", "pkg/.claude/agents.json"] });
+    expect(fs.existsSync(path.join(wt.path, ".claude/settings.json"))).toBe(false);
+    expect(fs.existsSync(path.join(wt.path, "ok.txt"))).toBe(true);
+  });
+
   it("restores blocked tracked files", async () => {
     const wt = await wtFor();
     fs.mkdirSync(path.join(wt.path, "secrets"));

@@ -44,9 +44,9 @@ describe("pipeline", () => {
 });
 
 describe("refining", () => {
-  it("owner_message in refining → job po/refine", () => {
+  it("owner_message in refining → job po/refine, worktree ensured first (I1: never the owner checkout)", () => {
     expect(transition(st(), { type: "owner_message", text: "make it blue" }, p)).toEqual({
-      ...empty, jobs: [{ role: "po", mode: "refine", input: { ownerMessage: "make it blue" } }],
+      ...empty, jobs: [{ role: "po", mode: "refine", input: { ownerMessage: "make it blue" } }], ensureWorktree: true,
     });
   });
   it("po done → waits on owner lock gate", () => {

@@ -45,7 +45,9 @@ describe("ClaudeCliRunner", () => {
     expect(a).toContain("-p");
     expect(a).not.toContain("--bare");
     expect(a[a.indexOf("--output-format") + 1]).toBe("json");
-    expect(a[a.indexOf("--setting-sources") + 1]).toBe("project,local");
+    // I1: no settings sources at all (not user, project or local), plus Atrium's own settings.
+    expect(a[a.indexOf("--setting-sources") + 1]).toBe("");
+    expect(JSON.parse(a[a.indexOf("--settings") + 1])).toEqual({ disableAllHooks: true });
     expect(a).toContain("--strict-mcp-config");
     expect(a[a.indexOf("--allowedTools") + 1]).toBe("Read,Edit");
     expect(a[a.indexOf("--disallowedTools") + 1]).toBe("Bash(git push:*)");
@@ -63,10 +65,11 @@ describe("ClaudeCliRunner", () => {
     expect(a[a.indexOf("--model") + 1]).toBe("sonnet");
   });
 
-  it("config-dir mode sets CLAUDE_CONFIG_DIR and omits --setting-sources", async () => {
+  it("config-dir mode sets CLAUDE_CONFIG_DIR and still loads no settings sources", async () => {
     await runner({ isolation: "config-dir", configDir: join(dir, "cfg") }).run(req());
     const r = argv();
-    expect(r.argv).not.toContain("--setting-sources");
+    expect(r.argv[r.argv.indexOf("--setting-sources") + 1]).toBe("");
+    expect(JSON.parse(r.argv[r.argv.indexOf("--settings") + 1])).toEqual({ disableAllHooks: true });
     expect(r.configDir).toBe(join(dir, "cfg"));
   });
 
