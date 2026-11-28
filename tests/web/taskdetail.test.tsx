@@ -98,8 +98,8 @@ describe("TaskDetail", () => {
   it("labels superseded and cancelled jobs in the timeline", async () => {
     renderPage();
     const tl = within(await screen.findByRole("list", { name: /timeline/i }));
-    expect(tl.getAllByText(/superseded/i).length).toBeGreaterThan(0)();
-    expect(tl.getAllByText(/cancelled/i).length).toBeGreaterThan(0)();
+    expect(tl.getAllByText(/superseded/i).length).toBeGreaterThan(0);
+    expect(tl.getAllByText(/cancelled/i).length).toBeGreaterThan(0);
   });
 
   it("caps long run output with a show-all control", async () => {
