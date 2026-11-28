@@ -785,6 +785,25 @@ describe("Engine", () => {
     await p;
   });
 
+  it("agentActivity says why and until when a waiting role waits (R12)", async () => {
+    const { repo, engine } = setup(() => done());
+    const { project } = mkProject(repo);
+    const t = repo.insertTask({ projectId: project.id, title: "T", idea: "i", pipelineId: "sdlc", pipelineVersion: 1 });
+    const budget = repo.insertJob({ taskId: t.id, role: "architect", mode: "work", input: {}, runner: "claude-cli" });
+    repo.updateJob(budget.id, { status: "waiting_runner", waitReason: "budget:window", notBefore: "2026-11-28T17:00:00.000Z" });
+    const limit = repo.insertJob({ taskId: t.id, role: "qa", mode: "final", input: {}, runner: "claude-cli" });
+    repo.updateJob(limit.id, { status: "waiting_runner", waitReason: "limit", notBefore: "2026-11-28T12:30:00.000Z" });
+    const queued = repo.insertJob({ taskId: t.id, role: "uiux", mode: "work", input: {}, runner: "claude-cli" });
+    const act = engine.agentActivity();
+    expect(act.roles.find((r) => r.role === "architect")).toEqual({
+      role: "architect", state: "waiting", taskId: t.id, since: budget.created_at, reason: "budget:window", notBefore: "2026-11-28T17:00:00.000Z",
+    });
+    expect(act.roles.find((r) => r.role === "qa")).toMatchObject({ state: "waiting", reason: "limit", notBefore: "2026-11-28T12:30:00.000Z", taskId: t.id });
+    const q = act.roles.find((r) => r.role === "uiux")!;
+    expect(q).toEqual({ role: "uiux", state: "queued", taskId: t.id, since: queued.created_at });
+    expect(act.counts).toMatchObject({ waiting: 2, queued: 1 });
+  });
+
   it("start() polls and wakes on enqueue; stop() halts", async () => {
     const { repo, engine } = setup(() => done({ specMarkdown: "x", readyToLock: false }));
     const { project } = mkProject(repo);

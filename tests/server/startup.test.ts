@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { openDb } from "../../src/server/db/connection";
 import { Repo } from "../../src/server/db/repo";
 import type { Runner } from "../../src/server/runners/types";
-import { acquireLock, LOCK_FILE, startAtrium } from "../../src/server/startup";
+import { acquireLock, breakStale, LOCK_FILE, startAtrium } from "../../src/server/startup";
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atrium-startup-")));
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -51,7 +51,7 @@ describe("lockfile", () => {
 
     fs.writeFileSync(file, "999999999\n"); // dead pid
     const release = acquireLock(dir);
-    expect(fs.readFileSync(file, "utf8").trim()).toBe(String(process.pid));
+    expect(fs.readFileSync(file, "utf8")).toMatch(new RegExp(`^${process.pid} [0-9a-f]{32}\n$`));
     expect(() => acquireLock(dir)).toThrow(/another Atrium instance/); // we hold it now
     release();
     expect(fs.existsSync(file)).toBe(false);
@@ -59,6 +59,43 @@ describe("lockfile", () => {
     fs.writeFileSync(file, "garbage");
     acquireLock(dir)();
     expect(fs.existsSync(file)).toBe(false);
+  });
+});
+
+describe("lockfile races", () => {
+  const fresh = () => { const d = path.join(tmp, `r${n++}`); fs.mkdirSync(d); return { d, file: path.join(d, LOCK_FILE) }; };
+
+  it("release() checks the nonce, not only the pid", () => {
+    const { d, file } = fresh();
+    const release = acquireLock(d);
+    fs.writeFileSync(file, `${process.pid} ${"0".repeat(32)}\n`); // same pid, someone else's lock
+    release();
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  it("a starter that judged a lock stale cannot delete the lock another starter took meanwhile", () => {
+    const { d, file } = fresh();
+    const stale = "999999999 deadbeef\n";
+    fs.writeFileSync(file, stale);
+    const releaseA = acquireLock(d); // A breaks the stale lock and takes it
+    const aContent = fs.readFileSync(file, "utf8");
+    breakStale(file, `${file}.breaking`, stale); // B acts on its earlier (stale) reading
+    expect(fs.readFileSync(file, "utf8")).toBe(aContent);
+    expect(() => acquireLock(d)).toThrow(/another Atrium instance/); // and B then refuses
+    releaseA();
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it("an abandoned breaking mutex is cleared; no temp files are left behind", () => {
+    const { d, file } = fresh();
+    fs.writeFileSync(file, "999999999 x\n");
+    fs.writeFileSync(`${file}.breaking`, "999999999\n");
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(`${file}.breaking`, old, old);
+    const release = acquireLock(d);
+    expect(fs.readFileSync(file, "utf8").startsWith(`${process.pid} `)).toBe(true);
+    release();
+    expect(fs.readdirSync(d)).toEqual([]);
   });
 });
 
@@ -90,7 +127,7 @@ describe("startAtrium", () => {
     const s = liveState();
     const started = await startAtrium({ ATRIUM_DATA_DIR: s.dataDir, ATRIUM_PORT: "0", ATRIUM_LOG_LEVEL: "silent" }, { runner: idle, log: quiet });
     try {
-      expect(fs.readFileSync(path.join(s.dataDir, LOCK_FILE), "utf8").trim()).toBe(String(process.pid));
+      expect(fs.readFileSync(path.join(s.dataDir, LOCK_FILE), "utf8").split(" ")[0]).toBe(String(process.pid));
       const port = (started.app.server.address() as AddressInfo).port;
       const r = await started.app.inject({ method: "GET", url: "/api/agents/activity", headers: { host: `127.0.0.1:${port}` } });
       expect(r.statusCode).toBe(200); // ready after recover + start

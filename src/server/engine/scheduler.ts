@@ -30,7 +30,7 @@ import { buildRunRequest } from "./runRequest";
 import { agentActivity, checkGuardrails, type AgentActivity } from "./usage";
 
 export { agentActivity, checkGuardrails } from "./usage";
-export type { AgentActivity, GuardrailResult } from "./usage";
+export type { AgentActivity, GuardrailResult, WaitReason } from "./usage";
 
 export interface EngineOptions {
   repo: Repo;

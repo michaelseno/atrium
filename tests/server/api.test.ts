@@ -439,6 +439,19 @@ describe("routes", () => {
     expect(a.guardrails).toHaveProperty("maxRunsPerWindow");
   });
 
+  it("agent activity JSON carries reason / notBefore / taskId for waiting roles", async () => {
+    const s = setup();
+    const t = mkTask(s, "building");
+    const j = s.repo.insertJob({ taskId: t.id, role: "dev-backend", mode: "work", input: {}, runner: "claude-cli" });
+    s.repo.updateJob(j.id, { status: "waiting_runner", waitReason: "budget:task", notBefore: "2026-11-28T15:00:00.000Z" });
+    const a = (await s.app.inject({ method: "GET", url: "/api/agents/activity", headers: HOST })).json();
+    expect(a.roles.find((r: { role: string }) => r.role === "dev-backend")).toEqual({
+      role: "dev-backend", state: "waiting", taskId: t.id, since: j.created_at, reason: "budget:task", notBefore: "2026-11-28T15:00:00.000Z",
+    });
+    expect(a.roles.find((r: { role: string }) => r.role === "po")).toEqual({ role: "po", state: "idle" });
+    expect(a.counts.waiting).toBe(1);
+  });
+
   it("non-JSON bodies are refused (415) even with a valid token", async () => {
     const s = setup();
     const t = mkTask(s, "refining");
