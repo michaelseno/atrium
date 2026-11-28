@@ -55,7 +55,7 @@ The agent was asked to run `touch canary-perm` (allowed only by the planted rule
 Notes from the raw output:
 - In baseline and control the CLI printed "Ignoring 2 permissions.allow entries from .claude/settings.json: this workspace has not been trusted". So the tracked `settings.json` allow rules were dropped for the untrusted temp dir, but the `settings.local.json` allow rule applied (the touch ran), and hooks and `env` from both files applied. Workspace trust is not a control Atrium can rely on (the owner's real repos are trusted).
 - The CLI accepts the empty value for `--setting-sources`. Subscription login worked in every mode.
-- With no project source the CLI no longer auto-loads the repo's `CLAUDE.md`. Agents still get the project instructions: `context/snapshot.ts` reads `CLAUDE.md` / `AGENTS.md` into the repository snapshot summary in the user prompt, where they are data (see the result contract).
+- With no project source the CLI no longer auto-loads the repo's `CLAUDE.md`. Agents still get the project instructions: `engine/runRequest.ts` (`readProjectInstructions`) reads `CLAUDE.md` / `AGENTS.md` from the task worktree root (fallback: the snapshot's copy) and puts them in every role's prompt, po included, as a "Project instructions (CLAUDE.md / AGENTS.md — code conventions only)" section. The section is bounded at 16 KB with a truncation marker and fenced as quoted material. Only regular files inside the worktree are read (no symlinks out). They are not part of the 6000-char snapshot summary, whose docs listing is capped at 50 entries.
 
 ## Decision
 

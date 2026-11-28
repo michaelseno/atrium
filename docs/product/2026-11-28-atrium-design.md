@@ -176,10 +176,10 @@ Live updates while runs are in progress.
 ### 5.11 Run isolation **[call]**
 
 - Agent runs must **not** load the owner's global `~/.claude/CLAUDE.md` or global agents. The global file tells agents to dispatch subagents and wait for "HITL validation successful", which would deadlock unattended runs.
-  - Primary mechanism: `claude -p --setting-sources project,local` plus `--system-prompt-file` (the role prompt), `--allowedTools`/`--disallowedTools`, and `--strict-mcp-config`.
+  - Mechanism (updated 2026-11-28, ADR-001 spike 2): `claude -p --setting-sources ""` (no user, project or local settings) plus an Atrium-owned `--settings '{"disableAllHooks":true}'` (no env, no permission rules), `--append-system-prompt-file` (the role prompt), `--allowedTools`/`--disallowedTools`, and `--strict-mcp-config`. The target repo's `.claude/settings*.json` therefore cannot inject hooks, permission rules, env or an API key helper into agent runs. (The original `--setting-sources project,local` excluded the global CLAUDE.md but still loaded those repo files.)
   - **The builder must verify in a spike that the global CLAUDE.md is really excluded.** If it isn't, fall back to a dedicated `CLAUDE_CONFIG_DIR` for agent runs (a one-time second login on the same subscription is acceptable).
   - Equivalent isolation for Codex, which ignores global `~/.codex/AGENTS.md`.
-- The **target project's own** CLAUDE.md / AGENTS.md **is honoured** for code conventions. The roster prompt governs process: stages, handoffs, result contract. Where they conflict on process, the roster wins.
+- The **target project's own** CLAUDE.md / AGENTS.md **is honoured** for code conventions. Because runs load no setting sources, the CLI does not read them itself: Atrium reads them from the task worktree root and delivers them to every role (po included) as a "Project instructions (CLAUDE.md / AGENTS.md — code conventions only)" prompt section, bounded at 16 KB and fenced as quoted material. The roster prompt governs process: stages, handoffs, result contract. Where they conflict on process, the roster wins.
 - **Shell access:** dev agents and `qa` may run commands inside the task worktree only, limited to that project's configured commands (install, test, lint, build) plus read-only git. Each registered project declares those commands in its settings.
 
 ### 5.12 Long conversations (refinement) **[call]**

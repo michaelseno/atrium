@@ -159,6 +159,19 @@ describe("snapshot", () => {
     expect(s.warnings.some((w) => w.includes("truncated"))).toBe(true);
   });
 
+  it("N1: summary lists at most 50 docs, keeps GitHub, and carries no project instructions", async () => {
+    const { dir } = mkRepo();
+    fs.writeFileSync(path.join(dir, "CLAUDE.md"), "INSTR-MARKER\n");
+    const s = await buildSnapshot(proj(dir), { gh: okGh({ "pr list": [{ number: 9, title: "PR-MARKER", headRefName: "b" }] }) });
+    s.local.docsTree = Array.from({ length: 354 }, (_, i) => `docs/some/deep/path/document-${i}-with-a-long-descriptive-name.md`);
+    const out = summarizeSnapshot(s);
+    expect(out.match(/^- docs\//gm)).toHaveLength(50);
+    expect(out).toContain("- … and 304 more");
+    expect(out).toContain("PR-MARKER");
+    expect(out).not.toContain("INSTR-MARKER");
+    expect(s.local.instructions).toContain("INSTR-MARKER"); // still captured, delivered by buildRunRequest
+  });
+
   it("summary is bounded", async () => {
     const { dir } = mkRepo();
     const many = Array.from({ length: 400 }, (_, i) => ({ number: i, title: "t".repeat(60) + i, headRefName: "b" }));

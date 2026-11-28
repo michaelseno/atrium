@@ -157,6 +157,9 @@ export async function buildSnapshot(project: Project, opts: { gh?: GhExec; taskT
   };
 }
 
+/** Docs paths listed in the summary; the rest are counted. */
+export const MAX_DOCS_IN_SUMMARY = 50;
+
 /** Compact text for agent prompts; hard-capped at maxChars. */
 export function summarizeSnapshot(s: Snapshot, maxChars = 6000): string {
   const L: string[] = [];
@@ -164,7 +167,13 @@ export function summarizeSnapshot(s: Snapshot, maxChars = 6000): string {
   L.push("## Local", `branch: ${s.local.branch}`,
     `dirty: ${s.local.dirtyFiles.join(", ") || "none"}`, `untracked: ${s.local.untracked.join(", ") || "none"}`,
     `divergence: ahead ${s.divergence.aheadBy}, behind ${s.divergence.behindBy}`);
-  if (s.local.docsTree.length) L.push("docs:", ...s.local.docsTree.map((d) => `- ${d}`));
+  if (s.local.docsTree.length) {
+    // N1: a large docs tree must not crowd the GitHub section out of the budget.
+    const shown = s.local.docsTree.slice(0, MAX_DOCS_IN_SUMMARY);
+    L.push("docs:", ...shown.map((d) => `- ${d}`));
+    const more = s.local.docsTree.length - shown.length;
+    if (more > 0) L.push(`- … and ${more} more`);
+  }
   L.push("## GitHub");
   if (!s.github.available) L.push(`unavailable: ${s.github.reason}`);
   else {
@@ -173,7 +182,7 @@ export function summarizeSnapshot(s: Snapshot, maxChars = 6000): string {
     L.push("recently merged:", ...s.github.recentMergedPrs.map((p) => `- #${p.number} ${p.title}`));
     L.push("CI:", ...s.github.ci.map((c) => `- ${c.name}: ${c.status}/${c.conclusion}`));
   }
-  if (s.local.instructions) L.push("## Project instructions", s.local.instructions);
+  // N1: project instructions are NOT part of this budget; buildRunRequest delivers them as their own section.
   const out = L.join("\n");
   if (out.length <= maxChars) return out;
   const note = "\n…[truncated]";

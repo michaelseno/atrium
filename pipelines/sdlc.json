@@ -1,4 +1,4 @@
-{ "id": "sdlc", "version": 1,
+{ "id": "sdlc", "version": 2,
   "task": [
     { "stage": "refining",          "role": "po",        "mode": "refine", "gate": "owner_lock", "next": "planning" },
     { "stage": "planning",          "steps": [{ "role": "architect" }, { "role": "uiux", "when": "anySubtaskTag:ui" }],

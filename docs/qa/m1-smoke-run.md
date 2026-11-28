@@ -25,13 +25,15 @@ From the Atrium repo root:
 npm install
 npm run build:web
 npm run atrium -- project add ~/Documents/Development/2026_fortfolio_projects/release-confidence-platform \
-  --setup "uv sync --extra dev" --test "uv run pytest -q" --lint "uv run ruff check ." \
+  --setup "uv sync --extra dev" --test "uv run --frozen pytest -q" --lint "uv run --frozen ruff check ." \
   --deny ".local-configs/**,infra/**/*.tfstate*"
 npm run atrium -- project list     # expect github_repo=<owner>/release-confidence-platform branch=<default>
 npm start                          # serves http://127.0.0.1:4317
 ```
 
-Open http://127.0.0.1:4317 in the browser and create the task from the New idea page.
+`--frozen` on test and lint is required: RCP tracks `uv.lock`, and a plain `uv run` may rewrite it. A rewritten lockfile would leave the worktree dirty, which fails verification (approval is bound to a clean worktree, I2).
+
+Open http://127.0.0.1:4317 in the browser and create the task from the New idea page. The task worktree is created, and the setup command (`uv sync --extra dev`) runs, with the **first refinement message**. If setup fails, refinement waits behind an "Engine error: a side effect failed" card. Fix the cause and answer **Retry** (re-runs setup), or **Cancel task**.
 
 ## 2. During the run: watch for
 
