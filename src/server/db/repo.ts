@@ -1,10 +1,12 @@
-import { ulid } from "ulid";
+import { monotonicFactory } from "ulid";
 import type { Db } from "./connection";
 import type {
   DecisionCard, DecisionRow, JobMode, JobRow, JobStatus, MessageRow, ProjectRow, ProjectSettings,
   Role, RunnerStateRow, RunRow, SnapshotRow, SubtaskRow, SubtaskSpec, SubtaskStage, TaskRow, TaskStage,
 } from "../domain/types";
 
+// Monotonic so ids sort in insertion order even within the same millisecond.
+const ulid = monotonicFactory();
 const now = () => new Date().toISOString();
 const json = (v: unknown) => JSON.stringify(v);
 

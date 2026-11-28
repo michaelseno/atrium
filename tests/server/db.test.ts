@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { openDb } from "../../src/server/db/connection";
 import { Repo } from "../../src/server/db/repo";
 
@@ -20,7 +23,7 @@ describe("db", () => {
     expect(() => db.prepare("DELETE FROM events").run()).toThrow();
   });
 
-  it("seeds settings and is idempotent on re-migration", () => {
+  it("seeds settings", () => {
     const repo = new Repo(openDb(":memory:"));
     expect(repo.getSetting("concurrency")).toBe(1);
     const r = repo.getSetting<Record<string, string>>("runnerForRole")!;
@@ -72,5 +75,38 @@ describe("db", () => {
     expect(repo.getRunnerState("claude-cli")).toEqual({ runner: "claude-cli", paused_until: "x", backoff_level: 2 });
     repo.setSetting("concurrency", 2);
     expect(repo.getSetting("concurrency")).toBe(2);
+  });
+
+  it("reopening a file db is idempotent (one schema_version row, wal, no duplicate seeds)", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-db-"));
+    try {
+      const file = path.join(dir, "sub", "atrium.db");
+      const db1 = openDb(file);
+      const before = new Repo(db1).db.prepare("SELECT key, value_json FROM settings ORDER BY key").all();
+      db1.close();
+      const db2 = openDb(file);
+      expect(db2.prepare("SELECT version FROM schema_version").all()).toEqual([{ version: 1 }]);
+      expect(db2.pragma("journal_mode", { simple: true })).toBe("wal");
+      expect(db2.prepare("SELECT key, value_json FROM settings ORDER BY key").all()).toEqual(before);
+      db2.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("lists rows in insertion order even within one millisecond", () => {
+    const repo = new Repo(openDb(":memory:"));
+    const p = repo.insertProject({ name: "p", path: "/p", githubRepo: null, settings: { commands: { test: "t" }, deniedPaths: [], defaultBranch: "main" } });
+    const t = repo.insertTask({ projectId: p.id, title: "t", idea: "i", pipelineId: "d", pipelineVersion: 1 });
+    const keys: string[] = [];
+    const jobIds: string[] = [];
+    for (let i = 0; i < 50; i++) {
+      const key = `k${i}`;
+      keys.push(key);
+      repo.insertSubtask({ taskId: t.id, spec: { key, title: key, description: "", acceptance: [], area: "backend", tags: [], dependsOn: [] } });
+      jobIds.push(repo.insertJob({ taskId: t.id, role: "po", mode: "work", input: {}, runner: "claude-cli" }).id);
+    }
+    expect(repo.listSubtasks(t.id).map((s) => s.key)).toEqual(keys);
+    expect(repo.listJobs({ taskId: t.id }).map((j) => j.id)).toEqual(jobIds);
   });
 });
