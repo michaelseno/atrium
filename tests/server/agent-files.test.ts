@@ -1,0 +1,65 @@
+import { describe, it, expect } from 'vitest';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadAgents } from '../../src/server/agents/loader.js';
+import { ROLES } from '../../src/server/domain/types.js';
+
+const AGENTS_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../agents');
+const PLACEHOLDERS = new Set(['Bash(project:test)', 'Bash(project:lint)', 'Bash(project:setup)']);
+const WRITE_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit']);
+const baseName = (t: string) => t.split('(')[0]!.trim().toLowerCase();
+const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
+
+describe('roster agent files', () => {
+  const agents = loadAgents(AGENTS_DIR);
+
+  it('all roster files load and are lean', () => {
+    expect([...agents.keys()].sort()).toEqual([...ROLES].sort());
+    for (const def of agents.values()) {
+      expect(words(def.body), `${def.role} body words`).toBeLessThanOrEqual(900);
+      for (const banned of ['Agent(', 'subagent', 'HITL validation successful', 'git push']) {
+        expect(def.body.includes(banned), `${def.role} mentions ${banned}`).toBe(false);
+      }
+      expect(def.body, `${def.role} must not restate the result contract`).not.toContain('## RESULT CONTRACT');
+    }
+  });
+
+  it('write access only for dev-backend and dev-frontend', () => {
+    const writers = [...agents.values()].filter((d) => d.access === 'write').map((d) => d.role).sort();
+    expect(writers).toEqual(['dev-backend', 'dev-frontend']);
+  });
+
+  it('qa tools include test and lint placeholders', () => {
+    const qa = agents.get('qa')!;
+    expect(qa.tools).toContain('Bash(project:test)');
+    expect(qa.tools).toContain('Bash(project:lint)');
+  });
+
+  it('read_only roles list no write tools and no Bash beyond project placeholders', () => {
+    for (const def of agents.values()) {
+      if (def.access !== 'read_only') continue;
+      for (const t of def.tools) {
+        expect(WRITE_TOOLS.has(baseName(t)), `${def.role} lists ${t}`).toBe(false);
+        if (baseName(t) === 'bash') expect(PLACEHOLDERS.has(t), `${def.role} lists ${t}`).toBe(true);
+      }
+    }
+  });
+
+  it('no role lists web tools or non-placeholder Bash', () => {
+    for (const def of agents.values()) {
+      for (const t of def.tools) {
+        expect(['webfetch', 'websearch'].includes(baseName(t)), `${def.role} lists ${t}`).toBe(false);
+        if (baseName(t) === 'bash') expect(PLACEHOLDERS.has(t), `${def.role} lists ${t}`).toBe(true);
+      }
+    }
+  });
+
+  it('dev roles get the full build toolset', () => {
+    for (const r of ['dev-backend', 'dev-frontend'] as const) {
+      const tools = agents.get(r)!.tools;
+      for (const t of ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash(project:test)', 'Bash(project:lint)', 'Bash(project:setup)']) {
+        expect(tools, `${r} missing ${t}`).toContain(t);
+      }
+    }
+  });
+});
