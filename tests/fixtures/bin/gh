@@ -1,0 +1,49 @@
+#!/usr/bin/env node
+// Fake `gh` for e2e tests, put first on the server's PATH. Never talks to GitHub.
+// State lives in $FAKE_GH_DIR: calls.jsonl (every invocation), prs.json (created PRs).
+// If $FAKE_GH_DIR/hang-create exists, `pr create` records the PR, removes the flag, writes
+// gh-create.pid and then hangs (a crash "after PR creation, before Atrium recorded it").
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const dir = process.env.FAKE_GH_DIR;
+if (!dir) { process.stderr.write("fake gh: FAKE_GH_DIR is not set\n"); process.exit(97); }
+const args = process.argv.slice(2);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const prsFile = join(dir, "prs.json");
+const prs = existsSync(prsFile) ? JSON.parse(readFileSync(prsFile, "utf8")) : [];
+const log = (extra = {}) => appendFileSync(join(dir, "calls.jsonl"), JSON.stringify({ args, ...extra }) + "\n");
+
+const [group, cmd] = args;
+if (group === "pr" && cmd === "create") {
+  const repo = opt("-R");
+  const head = opt("--head");
+  const bodyFile = opt("--body-file");
+  const title = args.find((a) => a.startsWith("--title="))?.slice("--title=".length);
+  const body = bodyFile ? readFileSync(bodyFile, "utf8") : "";
+  const url = `https://github.com/${repo}/pull/${prs.length + 1}`;
+  prs.push({ url, head, base: opt("--base"), title, body });
+  writeFileSync(prsFile, JSON.stringify(prs));
+  log({ body });
+  const flag = join(dir, "hang-create");
+  if (existsSync(flag)) {
+    unlinkSync(flag);
+    writeFileSync(join(dir, "gh-create.pid"), String(process.pid));
+    setInterval(() => {}, 1000);
+  } else {
+    process.stdout.write(`${url}\n`);
+  }
+} else if (group === "pr" && cmd === "list") {
+  log();
+  const head = opt("--head");
+  const state = opt("--state");
+  const hit = head && state === "open" ? prs.filter((p) => p.head === head).map((p) => ({ url: p.url })) : [];
+  process.stdout.write(JSON.stringify(hit));
+} else if ((group === "issue" || group === "run") && cmd === "list") {
+  log();
+  process.stdout.write("[]");
+} else {
+  log({ unsupported: true });
+  process.stderr.write(`fake gh: unsupported command ${args.join(" ")}\n`);
+  process.exit(1);
+}

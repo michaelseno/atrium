@@ -1,0 +1,138 @@
+/**
+ * Task 16 Step 1: idea → PR through the real server (startup module, HTTP guard, engine, git, release)
+ * with the fake claude scripted per role, a temp project with a bare origin, and a fake `gh`.
+ */
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import http from "node:http";
+import { BASE_ENV } from "../../src/server/runners/env";
+import { CANARIES, World, baseSteps, git, refineAndLock, subjects, waitFor, type Json } from "./harness/world";
+
+describe("e2e lifecycle", () => {
+  let w: World;
+  beforeAll(() => {
+    w = new World(baseSteps({
+      // The architect asks the owner once; the answer resumes it.
+      "architect/work": [
+        { status: "question", summary: "need a format", question: { to: "owner", text: "Plain text or JSON?", options: ["Plain text", "JSON"] } },
+        { status: "done", summary: "design", expectInPrompt: ["Plain text"],
+          data: { subtasks: [{ key: "greet", title: "Add greeting", description: "Create greet.txt.", acceptance: ["greet.txt exists"], area: "backend", tags: [], dependsOn: [] }],
+            designMarkdown: "# Design\n\nOne plain text file." } },
+      ],
+    }));
+  });
+  afterAll(async () => { await w?.dispose(); });
+
+  it("idea to PR with fake claude", async () => {
+    const ownerBefore = w.ownerCheckout();
+    await w.start();
+
+    // The real guard is in front of everything: no token / foreign origin / bad host are refused.
+    expect((await w.request("POST", "/api/tasks", { projectId: w.projectId, title: "x", idea: "y" }, { token: null })).status).toBe(403);
+    expect((await w.request("POST", "/api/tasks", { projectId: w.projectId, title: "x", idea: "y" }, { origin: "http://evil.example" })).status).toBe(403);
+    expect((await w.request("GET", "/api/tasks", undefined, { host: "evil.example" })).status).toBe(421);
+    expect((await w.ok("GET", "/api/tasks")).tasks).toEqual([]);
+
+    // SSE stream (same Host rule), collected for the whole run.
+    const sse: Json[] = [];
+    const sseReq = http.get({ host: "127.0.0.1", port: w.port, path: "/api/stream", headers: { host: `127.0.0.1:${w.port}` } }, (res) => {
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (c: string) => {
+        buf += c;
+        let i: number;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const frame = buf.slice(0, i); buf = buf.slice(i + 2);
+          const data = frame.split("\n").find((l) => l.startsWith("data: "));
+          if (data) sse.push(JSON.parse(data.slice(6)));
+        }
+      });
+    });
+    sseReq.on("error", () => undefined);
+    await waitFor("sse connected", () => sseReq.socket?.readyState === "open");
+    await new Promise((r) => setTimeout(r, 200));
+
+    // create → message → lock
+    const id = await refineAndLock(w, "Greeting", "Add a greeting file");
+
+    // (auto) → one escalation, answered by the owner
+    const esc = await w.waitDecision(id, "escalation");
+    expect(esc.card.title).toBe("Architect needs a decision");
+    expect((await w.ok("GET", "/api/decisions?status=open")).decisions.map((d: Json) => d.id)).toEqual([esc.id]);
+    await w.ok("POST", `/api/decisions/${esc.id}/answer`, { answer: "Plain text" });
+
+    // (auto) → building → final review → awaiting approval
+    const fin = await w.waitDecision(id, "final_approval", 60_000);
+    expect(fin.card.summaryMarkdown).toContain("Adds greet.txt");
+    const atApproval = await w.task(id);
+    expect(atApproval.task.stage).toBe("awaiting_approval");
+    expect(fin.reviewedSha).toBe(atApproval.task.verifiedSha);
+    expect(fin.reviewedSha).toBe(git(atApproval.task.worktreePath, ["rev-parse", "HEAD"]));
+    // Nothing has been pushed before the owner approves.
+    expect(git(w.origin, ["branch", "--list"])).not.toContain("atrium");
+    expect(w.prCreates()).toHaveLength(0);
+
+    await w.ok("POST", `/api/tasks/${id}/approve`);
+    const done = await w.waitStage(id, "pr_opened", 60_000);
+
+    // Stage pr_opened, PR url stored, branch on origin at exactly the reviewed commit.
+    const t = done.task;
+    expect(t.prUrl).toBe("https://github.com/acme/demo/pull/1");
+    expect(t.branch).toMatch(/^feature\/atrium-[a-z0-9]{6}-greeting$/);
+    expect(git(w.origin, ["rev-parse", `refs/heads/${t.branch}`])).toBe(fin.reviewedSha);
+    const creates = w.prCreates();
+    expect(creates).toHaveLength(1);
+    expect(creates[0]!.args).toEqual(expect.arrayContaining(["-R", "acme/demo", "--base", "main", "--head", t.branch, "--title=Add greeting"]));
+    expect(creates[0]!.body).toContain("Adds greet.txt.");
+    expect(creates[0]!.body).toContain("Generated with [Claude Code]");
+    expect(w.ghCalls().filter((c) => c.unsupported)).toEqual([]);
+
+    // The branch holds the spec, the design, the subtask commit and the qa report; the work is there.
+    const log = subjects(w.origin, t.branch);
+    expect(log).toEqual(expect.arrayContaining([
+      "atrium: add product spec greeting", "atrium: add design doc greeting", "atrium: greet: Add greeting", "atrium: add qa doc greeting",
+    ]));
+    expect(log.filter((s) => s.startsWith("atrium: greet:"))).toHaveLength(1);
+    expect(git(w.origin, ["show", `${t.branch}:greet.txt`])).toBe("hello");
+    expect(t.specPath).toMatch(/^docs\/product\/\d{4}-\d{2}-\d{2}-greeting-spec\.md$/);
+
+    // Exactly one escalation, answered; the final approval is answered too.
+    const decisions = done.decisions as Json[];
+    expect(decisions.map((d) => [d.kind, d.status])).toEqual([["escalation", "answered"], ["final_approval", "answered"]]);
+
+    // Runs per role (refine ×2, architect asked once then worked, one of every other step).
+    const roles = w.calls().map((c) => `${c.role}/${c.mode}`);
+    expect(roles).toEqual([
+      "po/refine", "po/refine", "architect/work", "coordinator/summarize_blocker", "architect/work",
+      "dev-backend/work", "qa/work", "qa/final", "quality-reviewer/work", "coordinator/release_summary", "release-manager/work",
+    ]);
+    // Refinement (read-only po, before the worktree exists) runs in the owner's checkout; every later
+    // agent runs in the task worktree. All with the ADR-001 isolation flag and only the allow-listed env.
+    for (const c of w.calls()) {
+      expect(c.cwd).toBe(c.role === "po" ? fs.realpathSync(w.proj) : fs.realpathSync(t.worktreePath));
+      expect(c.settingSources).toBe("project,local");
+      expect(c.hasApiKey).toBe(false);
+      expect(c.configDir).toBeNull();
+      // (macOS adds __CF_USER_TEXT_ENCODING to every process itself; it is not inherited.)
+      const extra = c.envKeys.filter((k) => !(BASE_ENV as readonly string[]).includes(k) && k !== "FAKE_CLAUDE_SCRIPT" && k !== "__CF_USER_TEXT_ENCODING");
+      expect(extra).toEqual([]);
+      for (const k of Object.keys(CANARIES)) expect(c.envKeys).not.toContain(k);
+    }
+    // Project commands (verification) got the allow-listed env too.
+    const verifyEnv = fs.readFileSync(w.verifyEnvFile, "utf8");
+    for (const v of Object.values(CANARIES)) expect(verifyEnv).not.toContain(v);
+    expect(verifyEnv).not.toContain("FAKE_GH_DIR");
+
+    // The owner's checkout is untouched (HEAD, branch, working tree).
+    expect(w.ownerCheckout()).toBe(ownerBefore);
+
+    // The SSE stream saw the run end to end.
+    await waitFor("sse pr_opened", () => sse.some((e) => e.type === "stage_changed" && e.payload?.to === "pr_opened"));
+    expect(sse.some((e) => e.type === "decision_opened")).toBe(true);
+    sseReq.destroy();
+
+    // A finished task refuses further owner actions.
+    expect((await w.request("POST", `/api/tasks/${id}/approve`)).status).toBe(409);
+    await w.stop();
+  }, 120_000);
+});

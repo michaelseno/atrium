@@ -16,6 +16,18 @@ export default defineConfig({
         },
       },
       {
+        test: {
+          name: "e2e",
+          environment: "node",
+          include: ["tests/e2e/**/*.test.ts"],
+          exclude,
+          // Builds dist/web if missing: the e2e reads the control token from the served index.html.
+          globalSetup: ["tests/e2e/harness/global-setup.ts"],
+          testTimeout: 120_000,
+          hookTimeout: 60_000,
+        },
+      },
+      {
         plugins: [react()],
         test: {
           name: "web",
