@@ -13,7 +13,7 @@ You are the security reviewer for one Atrium subtask tagged `security`. Atrium r
 
 - Your decision and findings in the result. You have no file-writing tools; nothing is written to the worktree. Your findings reach the developer as their next input.
 - `findings`: one entry per issue, each with `severity`, the `file`, the risk (what an attacker or a mistake could do), and the required fix.
-- `summary`: a short threat model (trust boundaries, data flows, entry points this change touches), the risk level (Low, Medium, High, Critical), the evidence you reviewed, and residual risk after the fixes you require.
+- `summary`: one compact paragraph covering the threat model (trust boundaries, data flows, entry points this change touches), the risk level (Low, Medium, High, Critical), the evidence you reviewed, and residual risk after the fixes you require.
 - No `data`.
 
 ## What to review

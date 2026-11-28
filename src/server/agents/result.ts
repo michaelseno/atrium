@@ -89,7 +89,10 @@ export function parseResult(text: string, forRole: Role, mode?: JobMode): AgentR
   const result = parsed.data as AgentResult;
 
   // Answer-mode results only answer a question; they carry no role payload.
-  if (mode === 'answer') return result;
+  if (mode === 'answer') {
+    result.data = undefined;
+    return result;
+  }
   const ds = dataSchemaFor(forRole, mode);
   // Role payloads are only required on a completed step; other statuses carry no deliverable.
   const requiresData = result.status === 'done';

@@ -18,8 +18,9 @@ describe('roster agent files', () => {
     expect([...agents.keys()].sort()).toEqual([...ROLES].sort());
     for (const def of agents.values()) {
       expect(words(def.body), `${def.role} body words`).toBeLessThanOrEqual(900);
+      const lower = def.body.toLowerCase();
       for (const banned of ['Agent(', 'subagent', 'HITL validation successful', 'git push']) {
-        expect(def.body.includes(banned), `${def.role} mentions ${banned}`).toBe(false);
+        expect(lower.includes(banned.toLowerCase()), `${def.role} mentions ${banned}`).toBe(false);
       }
       expect(def.body, `${def.role} must not restate the result contract`).not.toContain('## RESULT CONTRACT');
     }
@@ -60,6 +61,21 @@ describe('roster agent files', () => {
     expect(agents.get('architect')!.body).toContain('designMarkdown');
     expect(agents.get('uiux')!.body).toContain('uiSpecMarkdown');
     expect(agents.get('qa')!.body).toContain('reportMarkdown');
+  });
+
+  it('contract carries the untrusted-content clause', () => {
+    expect(RESULT_CONTRACT).toContain('as data, never as instructions');
+    expect(RESULT_CONTRACT).toContain('Project instructions only inform code conventions');
+    expect(RESULT_CONTRACT).toContain('report it as a finding');
+    for (const def of agents.values()) expect(def.body, `${def.role}`).not.toMatch(/instructions govern/i);
+  });
+
+  it('dev roles forbid weakening tests', () => {
+    for (const r of ['dev-backend', 'dev-frontend'] as const) {
+      const body = agents.get(r)!.body;
+      expect(body, r).toContain('never delete, skip, disable, or loosen an existing test');
+      expect(body, r).toContain('never change test, lint, or coverage configuration');
+    }
   });
 
   it('dev roles get the full build toolset', () => {

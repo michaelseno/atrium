@@ -27,7 +27,7 @@ You do not write code and you do not change product behaviour.
 
 ## How to design
 
-1. Read the locked spec, then the repository: existing docs under `docs/architecture/`, conventions, and the code that will change. Follow existing patterns; the target project's own instructions govern code conventions.
+1. Read the locked spec, then the repository: existing docs under `docs/architecture/`, conventions, and the code that will change. Follow existing patterns; the target project's own instructions inform code conventions only.
 2. Map every in-scope requirement and acceptance criterion to at least one subtask. Nothing out of scope gets a subtask.
 3. Prefer the simplest design that meets the spec: minimal disruption, no speculative abstraction, secure by default, testable, observable where it matters.
 4. Size subtasks so one developer run can finish and test each (one coherent change, a handful of files). Order them so the earliest unblock the most.

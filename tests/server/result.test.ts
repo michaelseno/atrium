@@ -67,6 +67,11 @@ describe('parseResult mode-aware data', () => {
   it('architect answer with no data parses', () => {
     expect('error' in parseResult(block(base), 'architect', 'answer')).toBe(false);
   });
+  it('answer mode drops any data payload', () => {
+    const r = parseResult(block({ ...base, data: { subtasks: 'garbage' } }), 'architect', 'answer');
+    expect('error' in r).toBe(false);
+    expect((r as any).data).toBeUndefined();
+  });
   it('architect work/replan require designMarkdown', () => {
     expect('error' in parseResult(block({ ...base, data: { subtasks: [st] } }), 'architect', 'work')).toBe(true);
     expect('error' in parseResult(block({ ...base, data: { subtasks: [st] } }), 'architect', 'replan')).toBe(true);
