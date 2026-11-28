@@ -16,7 +16,8 @@ export interface AgentResult {
 export interface SubtaskSpec { key: string; title: string; description: string;
   acceptance: string[]; area: 'backend'|'frontend'; tags: ('ui'|'security')[]; dependsOn: string[] }
 export interface DecisionCard { title: string; context: string;
-  options: { label: string; tradeoffs: string }[]; recommendation: string }
+  /** `action` (engine-error cards only): what answering with this option does. */
+  options: { label: string; tradeoffs: string; action?: 'retry'|'cancel' }[]; recommendation: string }
 export interface ProjectSettings { commands: { setup?: string; test: string; lint?: string };
   deniedPaths: string[]; defaultBranch: string;
   /** Extra env var NAMES passed to project commands and agent runs (allow-list; see runners/env.ts). */
@@ -44,4 +45,4 @@ export interface DecisionRow { id: string; task_id: string; subtask_id: string |
 export interface EventRow { id: number; task_id: string | null; type: string; payload_json: string; created_at: string }
 export interface SnapshotRow { id: string; task_id: string; phase: string; json: string; created_at: string }
 export interface RunnerStateRow { runner: string; paused_until: string | null; backoff_level: number }
-export interface PendingEffectRow { id: string; task_id: string; job_id: string | null; payload_json: string; status: 'pending'|'done'|'failed'; error: string | null; created_at: string; finished_at: string | null }
+export interface PendingEffectRow { id: string; task_id: string; job_id: string | null; payload_json: string; status: 'pending'|'done'|'failed'|'cancelled'; error: string | null; created_at: string; finished_at: string | null }

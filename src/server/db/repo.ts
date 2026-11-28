@@ -198,7 +198,7 @@ export class Repo {
   updateEffectPayload(id: string, payload: unknown): void {
     this.db.prepare("UPDATE pending_effects SET payload_json = ? WHERE id = ?").run(json(payload), id);
   }
-  finishEffect(id: string, status: "done" | "failed", error?: string): void {
+  finishEffect(id: string, status: "done" | "failed" | "cancelled", error?: string): void {
     this.db.prepare("UPDATE pending_effects SET status = ?, error = ?, finished_at = ? WHERE id = ?").run(status, error ?? null, now(), id);
   }
 

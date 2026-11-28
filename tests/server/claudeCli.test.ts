@@ -101,6 +101,17 @@ describe("ClaudeCliRunner", () => {
     expect(await runner({ bin: join(dir, "missing") }).cliVersion()).toBeNull();
   });
 
+  it("abort signal kills the process group and resolves as aborted", async () => {
+    scenario("slow");
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const p = runner({ killGraceMs: 200 }).run(req({ timeoutMs: 60_000, signal: ac.signal }));
+    setTimeout(() => ac.abort(), 200);
+    const o = await p;
+    expect(o).toMatchObject({ kind: "error", message: "aborted" });
+    expect(Date.now() - t0).toBeLessThan(5_000);
+  });
+
   it("returns ok with result text and usage", async () => {
     const o = await runner().run(req());
     expect(o.kind).toBe("ok");

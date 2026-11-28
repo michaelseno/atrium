@@ -8,6 +8,8 @@ export interface RunRequest {
   model: string;
   /** Project-declared env var names allowed through to the child (ProjectSettings.env). */
   projectEnv?: string[];
+  /** Aborting kills the run's process group (as on timeout); the run resolves as error "aborted". */
+  signal?: AbortSignal;
 }
 
 export type RunOutcome =

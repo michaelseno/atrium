@@ -85,6 +85,7 @@ export class ClaudeCliRunner implements Runner {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        req.signal?.removeEventListener("abort", onAbort);
         if (killTimer) clearTimeout(killTimer);
         try { unlinkSync(promptFile); } catch { /* already gone */ }
         resolve(o);
@@ -98,16 +99,21 @@ export class ClaudeCliRunner implements Runner {
         }
       };
 
-      const timer = setTimeout(() => {
-        timedOut = true;
+      let aborted = false;
+      const stop = (why: "timeout" | "aborted") => {
+        if (why === "timeout") timedOut = true; else aborted = true;
         killGroup("SIGTERM");
         killTimer = setTimeout(() => {
           killGroup("SIGKILL");
           child.stdout.destroy();
           child.stderr.destroy();
-          finish({ kind: "error", message: "timeout", raw: stdout + (stderr ? `\n${stderr}` : "") });
+          finish({ kind: "error", message: why, raw: stdout + (stderr ? `\n${stderr}` : "") });
         }, this.opts.killGraceMs ?? KILL_GRACE_MS);
-      }, req.timeoutMs);
+      };
+      const timer = setTimeout(() => stop("timeout"), req.timeoutMs);
+      const onAbort = () => { clearTimeout(timer); stop("aborted"); };
+      if (req.signal?.aborted) queueMicrotask(onAbort);
+      else req.signal?.addEventListener("abort", onAbort, { once: true });
 
       child.stdout.setEncoding("utf8");
       child.stderr.setEncoding("utf8");
@@ -119,6 +125,7 @@ export class ClaudeCliRunner implements Runner {
       child.on("close", (code) => {
         const raw = stdout + (stderr ? `\n${stderr}` : "");
         if (timedOut) return finish({ kind: "error", message: "timeout", raw });
+        if (aborted) return finish({ kind: "error", message: "aborted", raw });
         const durationMs = Date.now() - started;
 
         let parsed: { result?: unknown; is_error?: unknown; usage?: unknown } | null = null;

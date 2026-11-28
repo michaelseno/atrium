@@ -23,7 +23,7 @@ let n = 0;
 
 // ------------------------------------------------------------------ harness
 
-interface Call { role: Role; mode: string; cwd: string; user: string; system: string; model: string }
+interface Call { role: Role; mode: string; cwd: string; user: string; system: string; model: string; signal?: AbortSignal }
 type Script = (c: Call, count: number) => RunOutcome | Promise<RunOutcome>;
 
 class ScriptedRunner implements Runner {
@@ -34,7 +34,7 @@ class ScriptedRunner implements Runner {
   constructor(private script: Script) {}
   async run(req: RunRequest): Promise<RunOutcome> {
     const m = /Role: (\S+)\nMode: (\S+)/.exec(req.user)!;
-    const c: Call = { role: m[1] as Role, mode: m[2]!, cwd: req.cwd, user: req.user, system: req.system, model: req.model };
+    const c: Call = { role: m[1] as Role, mode: m[2]!, cwd: req.cwd, user: req.user, system: req.system, model: req.model, ...(req.signal ? { signal: req.signal } : {}) };
     this.calls.push(c);
     this.active++; this.maxActive = Math.max(this.maxActive, this.active);
     try {
@@ -416,6 +416,87 @@ describe("Engine", () => {
       expect(repo.listEffects({ taskId: task.id, status: "failed" })).toHaveLength(0);
       await engine.runUntilIdle();
       expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+    }, 60_000);
+
+    it("a failure applying an outcome after the job committed: job stays done, row failed, Retry re-runs only the effect", async () => {
+      let breakNext = false;
+      const { repo, engine, runner } = setup(happy({ "qa/work": () => { breakNext = true; return done(); } }, [S1]));
+      const { project } = mkProject(repo);
+      const task = await engine.createTask({ projectId: project.id, title: "Feedback", idea: "i" });
+      await engine.runUntilIdle();
+      await engine.lock(task.id);
+      const real = repo.updateSubtask.bind(repo);
+      // the verification feedback marks the subtask done: make that apply throw once
+      repo.updateSubtask = (id, p) => { if (breakNext) { breakNext = false; throw new Error("SQLITE_BUSY"); } return real(id, p); };
+      await engine.runUntilIdle();
+      const qa = repo.listJobs({ taskId: task.id }).find((j) => j.role === "qa" && j.mode === "work")!;
+      expect(qa.status).toBe("done");
+      const failed = repo.listEffects({ taskId: task.id, status: "failed" });
+      expect(failed).toHaveLength(1);
+      expect(JSON.parse(failed[0]!.payload_json).verify).toBeDefined();
+      expect(failed[0]!.error).toContain("SQLITE_BUSY");
+      const open = repo.listDecisions({ taskId: task.id, status: "open" });
+      expect(open).toHaveLength(1);
+      expect(open[0]!.resume_job_json).toBeNull();
+      expect(JSON.parse(open[0]!.card_json).title).toBe("Engine error: a side effect failed");
+      expect(types(repo, task.id).some((e) => e.type === "job_failed")).toBe(false);
+
+      expect((await engine.answerDecision(open[0]!.id, "retry")).ok).toBe(true);
+      await engine.runUntilIdle();
+      expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+      expect(runner.calls.filter((c) => c.role === "qa" && c.mode === "work")).toHaveLength(1); // the job was not redone
+      expect(repo.listEffects({ taskId: task.id, status: "failed" })).toHaveLength(0);
+    }, 60_000);
+
+    it("answering 'Cancel task' on an engine-error card cancels instead of retrying", async () => {
+      const { repo, engine } = setup(happy({}, [S1]));
+      const { project } = mkProject(repo);
+      for (const answer of ["Cancel task", "cancel"]) {
+        const task = await engine.createTask({ projectId: project.id, title: `C ${answer}`, idea: "i" });
+        await engine.runUntilIdle();
+        const j = repo.insertJob({ taskId: task.id, role: "po", mode: "refine", input: {}, runner: "claude-cli" });
+        repo.updateJob(j.id, { status: "running", attempts: 3 });
+        await engine.recover();
+        const [d] = repo.listDecisions({ taskId: task.id, status: "open" });
+        expect((await engine.answerDecision(d!.id, answer)).ok).toBe(true);
+        expect(repo.getTask(task.id)!.stage).toBe("cancelled");
+        expect(repo.listJobs({ taskId: task.id, status: "queued" })).toHaveLength(0);
+        expect(repo.getDecision(d!.id)!.status).toBe("answered");
+        expect(types(repo, task.id).some((e) => e.type === "decision_answered")).toBe(true);
+      }
+    }, 60_000);
+
+    it("cancelTask kills the running agent, drops its result, cancels outbox rows; recover skips the task", async () => {
+      const { repo, engine, runner } = setup(happy({
+        "architect/work": (c) => new Promise<RunOutcome>((resolve) => {
+          c.signal!.addEventListener("abort", () => resolve({ kind: "error", message: "aborted", raw: "" }));
+        }) as never,
+      }, [S1]));
+      const { project } = mkProject(repo);
+      const task = await engine.createTask({ projectId: project.id, title: "Kill", idea: "i" });
+      await engine.runUntilIdle();
+      await engine.lock(task.id);
+      const p = engine.runUntilIdle();
+      await until(() => runner.calls.some((c) => c.role === "architect"));
+      const arch = repo.listJobs({ taskId: task.id, status: "running" })[0]!;
+      // a stale outbox row for this task must not survive the cancel
+      repo.insertEffect({ taskId: task.id, payload: { verify: {} } });
+      expect((await engine.cancelTask(task.id)).ok).toBe(true);
+      await p;
+      expect(runner.calls.find((c) => c.role === "architect")!.signal!.aborted).toBe(true);
+      expect(repo.getJob(arch.id)).toMatchObject({ status: "failed", wait_reason: "cancelled" });
+      expect(types(repo, task.id).some((e) => e.type === "stale_result_dropped")).toBe(true);
+      expect(repo.listEffects({ taskId: task.id }).filter((e) => e.status === "pending" || e.status === "failed")).toHaveLength(0);
+      // a crash-left running job on a cancelled task: recover() neither re-queues nor escalates
+      const ghost = repo.insertJob({ taskId: task.id, role: "architect", mode: "work", input: {}, runner: "claude-cli" });
+      repo.updateJob(ghost.id, { status: "running", attempts: 5 });
+      const row = repo.insertEffect({ taskId: task.id, payload: { verify: {} } });
+      await engine.recover();
+      expect(repo.getJob(ghost.id)!.status).toBe("failed");
+      expect(repo.listEffects({ taskId: task.id }).find((e) => e.id === row.id)!.status).toBe("cancelled");
+      expect(repo.listDecisions({ taskId: task.id, status: "open" })).toHaveLength(0);
+      expect(repo.getTask(task.id)!.stage).toBe("cancelled");
+      expect(fs.existsSync(repo.getTask(task.id)!.worktree_path!)).toBe(true); // worktree kept
     }, 60_000);
 
     it("cancelTask closes decisions and drops queued jobs", async () => {

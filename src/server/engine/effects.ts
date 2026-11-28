@@ -50,8 +50,8 @@ export function engineErrorCard(what: string, error: string): DecisionCard {
     title: `Engine error: ${what}`,
     context: error,
     options: [
-      { label: "Retry", tradeoffs: "Runs the failed step again once you have fixed the cause." },
-      { label: "Cancel task", tradeoffs: "Stops the task; its branch and worktree are kept." },
+      { label: "Retry", tradeoffs: "Runs the failed step again once you have fixed the cause.", action: "retry" },
+      { label: "Cancel task", tradeoffs: "Stops the task; its branch and worktree are kept.", action: "cancel" },
     ],
     recommendation: "Check the error; retry if the cause was transient or is fixed, otherwise cancel the task.",
   };
