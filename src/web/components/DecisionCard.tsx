@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import * as api from "../api";
 import { Dialog } from "./Dialog";
@@ -52,6 +52,8 @@ function Header({ decision, kindLabel }: { decision: Open; kindLabel: string }) 
 
 function Escalation({ decision, onDone }: { decision: Open; onDone?: () => void }) {
   const card = asEscalation(decision.card);
+  // Engine-error cards are recognised by `action` on their options: the decisions API has no explicit marker, and
+  // agent-authored cards cannot carry `action` (the server's coordinator card schema strips unknown keys).
   const isEngineError = card.options.some((o) => o.action);
   const { busy, error, run } = useAction();
   const [text, setText] = useState("");
@@ -118,12 +120,11 @@ function Escalation({ decision, onDone }: { decision: Open; onDone?: () => void 
   );
 }
 
-function FinalApproval({ decision, branch, onDone }: { decision: Open; branch?: string | null; onDone?: () => void }) {
+function FinalApproval({ decision, onDone }: { decision: Open; branch?: string | null; onDone?: () => void }) {
   const summary = String((decision.card as { summaryMarkdown?: unknown } | null)?.summaryMarkdown ?? "");
   const { busy, error, run } = useAction();
   const [confirm, setConfirm] = useState(false);
   const [notes, setNotes] = useState("");
-  const name = decision.taskTitle || decision.taskId;
 
   return (
     <article className="card decision" aria-labelledby={`dc-${decision.id}`}>
@@ -148,22 +149,45 @@ function FinalApproval({ decision, branch, onDone }: { decision: Open; branch?: 
       {busy && <p role="status" className="muted">Working…</p>}
       {error && <div role="alert" className="notice notice-error"><p>Could not complete: {error}</p></div>}
       {confirm && (
-        <Dialog title="Approve and open PR?" onClose={() => setConfirm(false)}>
-          <p>
-            Approving <strong>{name}</strong>{branch ? <> on branch <code>{branch}</code></> : null} is your validation
-            for this change. Atrium will push the branch and open a pull request.
-          </p>
-          <div className="dialog-actions">
-            <button type="button" className="btn" data-autofocus onClick={() => setConfirm(false)}>Not yet</button>
-            <button
-              type="button" className="btn btn-primary" disabled={busy}
-              onClick={async () => { setConfirm(false); if (await run(() => api.approve(decision.taskId))) onDone?.(); }}
-            >
-              Approve and open PR
-            </button>
-          </div>
-        </Dialog>
+        <ApproveDialog
+          decision={decision} busy={busy} onClose={() => setConfirm(false)}
+          onApprove={async () => { setConfirm(false); if (await run(() => api.approve(decision.taskId))) onDone?.(); }}
+        />
       )}
     </article>
+  );
+}
+
+/** Approval is the owner's HITL sign-off (push + PR): the facts are re-read from the server when the dialog opens. */
+function ApproveDialog({ decision, busy, onClose, onApprove }: { decision: Open; busy: boolean; onClose: () => void; onApprove: () => void }) {
+  const [state, setState] = useState<{ status: "loading" } | { status: "error"; message: string } | { status: "ready"; title: string; branch: string | null }>({ status: "loading" });
+  useEffect(() => {
+    let live = true;
+    api.getTask(decision.taskId).then(
+      (d) => { if (live) setState({ status: "ready", title: d.task.title, branch: d.task.branch }); },
+      (e: unknown) => { if (live) setState({ status: "error", message: e instanceof Error ? e.message : String(e) }); },
+    );
+    return () => { live = false; };
+  }, [decision.taskId]);
+  const sha = decision.reviewedSha ? decision.reviewedSha.slice(0, 7) : null;
+  const ready = state.status === "ready" && !!state.branch && !!sha;
+  return (
+    <Dialog title="Approve and open PR?" onClose={onClose}>
+      {state.status === "loading" && <p role="status" className="muted">Checking what will be pushed…</p>}
+      {state.status === "error" && <div role="alert" className="notice notice-error"><p>Could not load the task: {state.message}</p></div>}
+      {state.status === "ready" && (
+        <p>
+          Approving <strong>{state.title}</strong>{state.branch && <> on branch <code>{state.branch}</code></>}
+          {sha && <> at commit <code>{sha}</code></>} is your validation for this change. Atrium will push the branch and open a pull request.
+        </p>
+      )}
+      {state.status !== "loading" && !ready && (
+        <p role="alert" className="warn">Can't confirm what will be pushed — reload.</p>
+      )}
+      <div className="dialog-actions">
+        <button type="button" className="btn" data-autofocus onClick={onClose}>Not yet</button>
+        <button type="button" className="btn btn-primary" disabled={busy || !ready} onClick={onApprove}>Approve and open PR</button>
+      </div>
+    </Dialog>
   );
 }

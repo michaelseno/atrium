@@ -100,7 +100,7 @@ export function TaskDetail() {
           <p>This stops the running agent and cancels the task. The branch and worktree are kept.</p>
           <div className="dialog-actions">
             <button type="button" className="btn" data-autofocus onClick={() => setConfirm(false)}>Keep task</button>
-            <button type="button" className="btn btn-danger" onClick={cancel}>Cancel task</button>
+            <button type="button" className="btn btn-danger" disabled={busy} onClick={cancel}>Cancel task</button>
           </div>
         </Dialog>
       )}

@@ -7,6 +7,7 @@ import type { Decision, Task } from "../../src/web/api";
 vi.mock("../../src/web/api", async (orig) => ({
   ...(await orig<typeof import("../../src/web/api")>()),
   listOpenDecisions: vi.fn(),
+  getTask: vi.fn(),
   listTasks: vi.fn(),
   answerDecision: vi.fn(),
   approve: vi.fn(),
@@ -47,12 +48,14 @@ const finalApproval: D = {
   reviewedSha: "abc1234def",
 };
 const task = { id: "t1", title: "Dark mode", branch: "atrium/dark-mode", stage: "awaiting_approval" } as Task;
+const taskDetail = (branch: string | null) => ({ task: { ...task, branch }, subtasks: [], decisions: [], warnings: [], refinement: { specMarkdown: null, readyToLock: false } }) as unknown as import("../../src/web/api").TaskDetail;
 
 const renderInbox = () => render(<MemoryRouter><Inbox /></MemoryRouter>);
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(api.listTasks).mockResolvedValue([task]);
+  vi.mocked(api.getTask).mockResolvedValue(taskDetail("atrium/dark-mode"));
 });
 
 describe("Inbox escalation card", () => {
@@ -156,8 +159,9 @@ describe("Inbox final approval card", () => {
     await userEvent.click(screen.getByRole("button", { name: /^approve/i }));
     expect(api.approve).not.toHaveBeenCalled();
     const dlg = screen.getByRole("dialog");
-    expect(within(dlg).getByText(/Dark mode/)).toBeTruthy();
+    expect(await within(dlg).findByText(/Dark mode/)).toBeTruthy();
     expect(within(dlg).getByText(/atrium\/dark-mode/)).toBeTruthy();
+    expect(within(dlg).getByText("abc1234")).toBeTruthy();
     await userEvent.click(within(dlg).getByRole("button", { name: /approve and open pr/i }));
     expect(api.approve).toHaveBeenCalledWith("t1");
 
@@ -168,6 +172,45 @@ describe("Inbox final approval card", () => {
     await userEvent.type(screen.getByLabelText(/notes for the team/i), "fix the contrast");
     await userEvent.click(back);
     expect(api.sendBack).toHaveBeenCalledWith("t1", "fix the contrast");
+  });
+});
+
+describe("Approve dialog safety", () => {
+  const openDialog = async () => {
+    vi.mocked(api.listOpenDecisions).mockResolvedValue([finalApproval]);
+    renderInbox();
+    await userEvent.click(await screen.findByRole("button", { name: /^approve/i }));
+    return screen.getByRole("dialog");
+  };
+  const approveBtn = (dlg: HTMLElement) => within(dlg).getByRole("button", { name: /approve and open pr/i }) as HTMLButtonElement;
+
+  it("keeps Approve disabled until the task has loaded", async () => {
+    vi.mocked(api.getTask).mockReturnValue(new Promise(() => {}));
+    const dlg = await openDialog();
+    expect(approveBtn(dlg).disabled).toBe(true);
+  });
+
+  it("keeps Approve disabled when getTask fails", async () => {
+    vi.mocked(api.getTask).mockRejectedValue(new api.ApiError(500, "boom"));
+    const dlg = await openDialog();
+    expect(await within(dlg).findByText(/can't confirm what will be pushed/i)).toBeTruthy();
+    expect(approveBtn(dlg).disabled).toBe(true);
+  });
+
+  it("keeps Approve disabled when the branch is missing", async () => {
+    vi.mocked(api.getTask).mockResolvedValue(taskDetail(null));
+    const dlg = await openDialog();
+    expect(await within(dlg).findByText(/can't confirm what will be pushed/i)).toBeTruthy();
+    expect(approveBtn(dlg).disabled).toBe(true);
+  });
+
+  it("keeps Approve disabled when the reviewed SHA is missing", async () => {
+    vi.mocked(api.listOpenDecisions).mockResolvedValue([{ ...finalApproval, reviewedSha: null }]);
+    renderInbox();
+    await userEvent.click(await screen.findByRole("button", { name: /^approve/i }));
+    const dlg = screen.getByRole("dialog");
+    expect(await within(dlg).findByText(/can't confirm what will be pushed/i)).toBeTruthy();
+    expect(approveBtn(dlg).disabled).toBe(true);
   });
 });
 
