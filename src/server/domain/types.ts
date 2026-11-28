@@ -28,12 +28,17 @@ export const ROLES: readonly Role[] = [
 
 // Row types as stored (snake_case columns; *_json columns are raw JSON text).
 export interface ProjectRow { id: string; name: string; path: string; github_repo: string | null; settings_json: string; created_at: string }
-export interface TaskRow { id: string; project_id: string; title: string; idea: string; stage: TaskStage; branch: string | null; worktree_path: string | null; spec_md: string | null; pipeline_id: string; pipeline_version: number; created_at: string; updated_at: string }
+export interface TaskRow { id: string; project_id: string; title: string; idea: string; stage: TaskStage; branch: string | null; worktree_path: string | null; spec_md: string | null; pipeline_id: string; pipeline_version: number; created_at: string; updated_at: string;
+  // migration 002 (optional so pre-002 fixtures still type-check)
+  agent_questions_this_step?: number; ready_to_lock?: number; warning?: string | null; design_path?: string | null;
+  ui_spec_path?: string | null; qa_report_path?: string | null; spec_path?: string | null; pr_url?: string | null }
 export interface SubtaskRow { id: string; task_id: string; key: string; title: string; spec_json: string; area: string; tags_json: string; depends_on_json: string; stage: SubtaskStage; step_index: number; loop_count: number }
-export interface JobRow { id: string; task_id: string | null; subtask_id: string | null; role: Role; mode: JobMode; input_json: string; status: JobStatus; runner: string; attempts: number; not_before: string | null; wait_reason: string | null; created_at: string }
+export interface JobRow { id: string; task_id: string | null; subtask_id: string | null; role: Role; mode: JobMode; input_json: string; status: JobStatus; runner: string; attempts: number; not_before: string | null; wait_reason: string | null; created_at: string;
+  retry_of?: string | null; run_id?: string | null; commit_sha?: string | null; finished_at?: string | null }
 export interface RunRow { id: string; job_id: string; runner: string; prompt_version: string | null; started_at: string; ended_at: string | null; exit_code: number | null; raw_output: string | null; result_json: string | null; usage_json: string | null; status: string }
 export interface MessageRow { id: string; task_id: string; subtask_id: string | null; kind: string; from_role: string | null; to_role: string | null; body: string; created_at: string }
-export interface DecisionRow { id: string; task_id: string; subtask_id: string | null; kind: string; card_json: string; status: string; answer_json: string | null; created_at: string; answered_at: string | null }
+export interface DecisionRow { id: string; task_id: string; subtask_id: string | null; kind: string; card_json: string; status: string; answer_json: string | null; created_at: string; answered_at: string | null; resume_job_json?: string | null }
 export interface EventRow { id: number; task_id: string | null; type: string; payload_json: string; created_at: string }
 export interface SnapshotRow { id: string; task_id: string; phase: string; json: string; created_at: string }
 export interface RunnerStateRow { runner: string; paused_until: string | null; backoff_level: number }
+export interface PendingEffectRow { id: string; task_id: string; job_id: string | null; payload_json: string; status: 'pending'|'done'|'failed'; error: string | null; created_at: string; finished_at: string | null }

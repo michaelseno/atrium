@@ -63,7 +63,7 @@ async function mustGit(cwd: string, args: string[]): Promise<string> {
 }
 
 /** `-c` overrides only for whichever of user.name / user.email the repo lacks. */
-async function identityArgs(wt: string): Promise<string[]> {
+export async function identityArgs(wt: string): Promise<string[]> {
   const out: string[] = [];
   const name = await git(wt, ["config", "user.name"]);
   if (name.code !== 0 || !name.stdout.trim()) out.push("-c", "user.name=Atrium");

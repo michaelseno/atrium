@@ -1,0 +1,477 @@
+import { describe, it, expect, afterAll, afterEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { openDb } from "../../src/server/db/connection";
+import { Repo } from "../../src/server/db/repo";
+import { EventBus } from "../../src/server/events/bus";
+import { ALWAYS_DENIED } from "../../src/server/projects/registry";
+import type { AgentResult, JobRow, ProjectRow, Role } from "../../src/server/domain/types";
+import type { RunOutcome, RunRequest, Runner } from "../../src/server/runners/types";
+import { ClaudeCliRunner } from "../../src/server/runners/claudeCli";
+import type { GhExec } from "../../src/server/context/snapshot";
+import { Engine, agentActivity, checkGuardrails } from "../../src/server/engine/scheduler";
+
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atrium-sched-")));
+afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
+const FAKE = path.resolve(__dirname, "../fixtures/fake-claude.mjs");
+const g = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd, stdio: "pipe", encoding: "utf8" });
+const PR_URL = "https://github.com/me/app/pull/42";
+let n = 0;
+
+// ------------------------------------------------------------------ harness
+
+interface Call { role: Role; mode: string; cwd: string; user: string; system: string; model: string }
+type Script = (c: Call, count: number) => RunOutcome | Promise<RunOutcome>;
+
+class ScriptedRunner implements Runner {
+  readonly id = "claude-cli" as const;
+  calls: Call[] = [];
+  active = 0;
+  maxActive = 0;
+  constructor(private script: Script) {}
+  async run(req: RunRequest): Promise<RunOutcome> {
+    const m = /Role: (\S+)\nMode: (\S+)/.exec(req.user)!;
+    const c: Call = { role: m[1] as Role, mode: m[2]!, cwd: req.cwd, user: req.user, system: req.system, model: req.model };
+    this.calls.push(c);
+    this.active++; this.maxActive = Math.max(this.maxActive, this.active);
+    try {
+      return await this.script(c, this.calls.filter((x) => x.role === c.role && x.mode === c.mode).length);
+    } finally { this.active--; }
+  }
+}
+
+const ok = (r: Partial<AgentResult> & { status: AgentResult["status"] }): RunOutcome => ({
+  kind: "ok", raw: "", durationMs: 1,
+  text: "work done\n```atrium-result\n" + JSON.stringify({ summary: "s", artifacts: [], findings: [], confidence: "high", ...r }) + "\n```",
+});
+const done = (data?: unknown) => ok({ status: "done", ...(data === undefined ? {} : { data }) });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(fn: () => boolean, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!fn()) { if (Date.now() > end) throw new Error("timeout waiting"); await sleep(10); }
+}
+
+const fakeGh: GhExec = async (args) => {
+  if (args[0] === "pr" && args[1] === "create") return { stdout: PR_URL + "\n", code: 0 };
+  if (args[0] === "pr" && args[1] === "list" && args.includes("--head")) return { stdout: "[]", code: 0 };
+  return { stdout: "", code: 1 }; // snapshot: GitHub unavailable
+};
+
+function mkProject(repo: Repo): { project: ProjectRow; owner: string; origin: string } {
+  const base = path.join(tmp, `p${n++}`);
+  const origin = path.join(base, "origin.git");
+  const owner = path.join(base, "owner");
+  fs.mkdirSync(base);
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+  execFileSync("git", ["clone", "-q", origin, owner], { stdio: "pipe" });
+  g(owner, "checkout", "-q", "-b", "main");
+  g(owner, "config", "user.name", "T"); g(owner, "config", "user.email", "t@t");
+  fs.writeFileSync(path.join(owner, "README.md"), "hi\n");
+  g(owner, "add", "-A"); g(owner, "commit", "-q", "-m", "init"); g(owner, "push", "-q", "-u", "origin", "main");
+  const project = repo.insertProject({
+    name: `app${n}`, path: owner, githubRepo: "me/app",
+    settings: { commands: { test: "true" }, deniedPaths: [...ALWAYS_DENIED, "secrets/**"], defaultBranch: "main" },
+  });
+  return { project, owner, origin };
+}
+
+const T0 = new Date("2026-11-28T12:00:00.000Z");
+function setup(script: Script | Runner, opts: { concurrency?: number; repo?: Repo; dataDir?: string } = {}) {
+  const repo = opts.repo ?? new Repo(openDb(":memory:"));
+  const bus = new EventBus(repo.db);
+  const clock = { t: new Date(T0) };
+  const runner = typeof script === "function" ? new ScriptedRunner(script) : script;
+  if (opts.concurrency) repo.setSetting("concurrency", opts.concurrency);
+  const dataDir = opts.dataDir ?? path.join(tmp, `data${n++}`);
+  const engine = new Engine({ repo, bus, runner, gh: fakeGh, now: () => clock.t, dataDir, pollMs: 50 });
+  engines.push(engine);
+  return { repo, bus, engine, clock, runner: runner as ScriptedRunner, dataDir };
+}
+const engines: Engine[] = [];
+afterEach(async () => { for (const e of engines.splice(0)) await e.stop(); });
+
+const S1 = { key: "s1", title: "API", description: "d", acceptance: ["a"], area: "backend", tags: [], dependsOn: [] };
+const S2 = { key: "s2", title: "Screen", description: "d", acceptance: ["a"], area: "frontend", tags: ["ui"], dependsOn: ["s1"] };
+
+/** Default happy-path script: every role completes; dev roles write a file in the worktree. */
+function happy(over: Partial<Record<string, (c: Call, k: number) => RunOutcome | Promise<RunOutcome> | undefined>> = {}, subtasks: unknown[] = [S1, S2]): Script {
+  return (c, k) => {
+    const o = over[`${c.role}/${c.mode}`]?.(c, k);
+    if (o) return o;
+    switch (`${c.role}/${c.mode}`) {
+      case "po/refine": return done({ specMarkdown: "# Spec\n\nLogin.", readyToLock: true });
+      case "architect/work": return done({ subtasks, designMarkdown: "# Design" });
+      case "uiux/work": return done({ uiSpecMarkdown: "# UI SPEC MARKER" });
+      case "dev-backend/work": fs.writeFileSync(path.join(c.cwd, `backend${k}.txt`), `b${k}\n`); return done();
+      case "dev-frontend/work": fs.writeFileSync(path.join(c.cwd, `frontend${k}.txt`), `f${k}\n`); return done();
+      case "qa/final": return done({ reportMarkdown: "# QA report" });
+      case "coordinator/release_summary": return done({ summaryMarkdown: "## Ready" });
+      case "coordinator/summarize_blocker":
+        return done({ card: { title: "Blocked", context: "ctx", options: [{ label: "A", tradeoffs: "t" }], recommendation: "A" } });
+      case "release-manager/work": return done({ prTitle: "Add login", prBody: "Body" });
+      default: return done();
+    }
+  };
+}
+
+const types = (repo: Repo, taskId: string) =>
+  (repo.db.prepare("SELECT type, payload_json FROM events WHERE task_id = ? ORDER BY id").all(taskId) as { type: string; payload_json: string }[]);
+const branchLog = (wt: string) => g(wt, "log", "--format=%s", "main..HEAD").trim().split("\n").filter(Boolean).reverse();
+
+// ------------------------------------------------------------------ tests
+
+describe("Engine", () => {
+  it("full happy path with scripted runner", async () => {
+    const { repo, engine, runner } = setup(happy());
+    // 12 runs for a 2-subtask task exceed the default per-task cap (10); the cap itself is tested below.
+    repo.setSetting("guardrails", { windowHours: 5, maxRunsPerWindow: 25, maxRunsPerTaskPerWindow: 20, maxRunsPerWeek: 150, runTimeoutMin: 30 });
+    const { project, origin } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "Add login", idea: "users log in" });
+    await engine.runUntilIdle();
+    expect(repo.getTask(task.id)!.stage).toBe("refining");
+    expect(repo.getTask(task.id)!.spec_md).toContain("# Spec");
+    expect(repo.getTask(task.id)!.ready_to_lock).toBe(1);
+
+    expect((await engine.lock(task.id)).ok).toBe(true);
+    await engine.runUntilIdle();
+
+    const t = repo.getTask(task.id)!;
+    expect(t.stage).toBe("awaiting_approval");
+    const decisions = repo.listDecisions({ taskId: task.id });
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]!).toMatchObject({ kind: "final_approval", status: "open" });
+    expect(JSON.parse(decisions[0]!.card_json)).toEqual({ summaryMarkdown: "## Ready" });
+
+    // roles ran in pipeline order
+    expect(runner.calls.map((c) => `${c.role}/${c.mode}`)).toEqual([
+      "po/refine", "architect/work", "uiux/work",
+      "dev-backend/work", "qa/work",
+      "dev-frontend/work", "design-reviewer/work", "qa/work",
+      "qa/final", "quality-reviewer/work", "coordinator/release_summary",
+    ]);
+    expect(runner.calls.find((c) => c.role === "architect")!.model).toBe("opus");
+    expect(runner.calls.find((c) => c.role === "dev-frontend")!.user).toContain("UI SPEC MARKER");
+    expect(runner.calls.find((c) => c.role === "design-reviewer")!.user).toContain("UI SPEC MARKER");
+    // write roles ran in the task worktree, never the owner's checkout
+    expect(runner.calls.find((c) => c.role === "dev-backend")!.cwd).toBe(t.worktree_path);
+
+    const ev = types(repo, task.id);
+    expect(ev.filter((e) => e.type === "stage_changed").map((e) => JSON.parse(e.payload_json).to))
+      .toEqual(["planning", "building", "final_review", "awaiting_approval"]);
+    const order = ev.map((e) => e.type);
+    const idx = (ty: string) => order.indexOf(ty);
+    expect(idx("worktree_ready")).toBeLessThan(idx("spec_written"));
+    expect(idx("spec_written")).toBeLessThan(idx("subtask_created"));
+    expect(idx("subtask_created")).toBeLessThan(idx("commit"));
+    expect(idx("commit")).toBeLessThan(idx("verification"));
+    expect(idx("decision_opened")).toBe(order.lastIndexOf("decision_opened"));
+    expect(order.filter((x) => x === "snapshot")).toHaveLength(2); // planning + final_review
+    expect(repo.listSnapshots(task.id).map((s) => s.phase)).toEqual(["planning", "final_review"]);
+
+    // commits: one per dev step, plus the engine's doc commits (spec, design, ui, qa report)
+    const log = branchLog(t.worktree_path!);
+    const devCommits = log.filter((s) => /^atrium: s\d:/.test(s));
+    expect(devCommits).toEqual(["atrium: s1: API", "atrium: s2: Screen"]);
+    expect(log).toHaveLength(devCommits.length + 4);
+    expect(log[0]).toMatch(/^atrium: add product spec add-login/);
+    for (const rel of [t.spec_path, t.design_path, t.ui_spec_path, t.qa_report_path]) {
+      expect(rel).toBeTruthy();
+      expect(fs.existsSync(path.join(t.worktree_path!, rel!))).toBe(true);
+    }
+    expect(t.design_path).toMatch(/^docs\/architecture\/\d{4}-\d\d-\d\d-add-login-design\.md$/);
+    expect(g(t.worktree_path!, "status", "--porcelain").trim()).toBe("");
+    for (const j of repo.listJobs({ taskId: task.id })) expect(j.status).toBe("done");
+
+    // release (R3): approval -> release-manager -> push + PR -> pr_opened
+    expect((await engine.approve(task.id)).ok).toBe(true);
+    expect(JSON.parse(repo.getDecision(decisions[0]!.id)!.answer_json!)).toEqual({ approved: true });
+    await engine.runUntilIdle();
+    const fin = repo.getTask(task.id)!;
+    expect(fin.stage).toBe("pr_opened");
+    expect(fin.pr_url).toBe(PR_URL);
+    expect(g(origin, "branch", "--list", fin.branch!).trim()).not.toBe("");
+  }, 60_000);
+
+  it("limit pauses runner and job waits (fake-claude)", async () => {
+    process.env.FAKE_CLAUDE_SCENARIO = "limit_with_reset";
+    try {
+      const dir = path.join(tmp, `cli${n++}`);
+      const cli = new ClaudeCliRunner({ bin: FAKE, isolation: "setting-sources", promptDir: path.join(dir, "prompts") });
+      const { repo, engine, clock } = setup(cli);
+      const { project } = mkProject(repo);
+      const task = await engine.createTask({ projectId: project.id, title: "T", idea: "i" });
+      await engine.tick();
+
+      const resetAt = new Date(1900000000 * 1000).toISOString();
+      expect(repo.getRunnerState("claude-cli")!.paused_until).toBe(resetAt);
+      const [job] = repo.listJobs({ taskId: task.id });
+      expect(job).toMatchObject({ status: "waiting_runner", wait_reason: "limit", not_before: resetAt });
+      expect(repo.listRuns(job!.id)).toHaveLength(1);
+
+      clock.t = new Date("2030-01-01T00:00:00Z"); // still before the reset
+      await engine.tick();
+      expect(repo.listRuns(job!.id)).toHaveLength(1);
+      expect(repo.getJob(job!.id)!.status).toBe("waiting_runner");
+      expect(agentActivity(repo, clock.t).roles.find((r) => r.role === "po")!.state).toBe("waiting");
+
+      process.env.FAKE_CLAUDE_SCENARIO = "ok"; // "hello from fake": unparseable -> retried once
+      clock.t = new Date(1900000000 * 1000 + 60_000);
+      await engine.tick();
+      expect(repo.listRuns(job!.id)).toHaveLength(2);
+      expect(repo.getJob(job!.id)!.status).toBe("failed");
+      const retry = repo.listJobs({ taskId: task.id }).find((j) => j.retry_of === job!.id)!;
+      expect(retry).toMatchObject({ role: "po", mode: "refine", status: "queued" });
+      expect(repo.getRunnerState("claude-cli")!.backoff_level).toBe(0);
+    } finally {
+      delete process.env.FAKE_CLAUDE_SCENARIO;
+    }
+  }, 30_000);
+
+  it("limit without a reset time backs off exponentially", async () => {
+    const { repo, engine, clock } = setup(() => ({ kind: "limit", resetAt: null, raw: "limit" }));
+    const { project } = mkProject(repo);
+    await engine.createTask({ projectId: project.id, title: "T", idea: "i" });
+    await engine.tick();
+    expect(repo.getRunnerState("claude-cli")).toMatchObject({ paused_until: new Date(T0.getTime() + 15 * 60_000).toISOString(), backoff_level: 1 });
+    clock.t = new Date(T0.getTime() + 16 * 60_000);
+    await engine.tick();
+    expect(repo.getRunnerState("claude-cli")).toMatchObject({ paused_until: new Date(clock.t.getTime() + 30 * 60_000).toISOString(), backoff_level: 2 });
+  });
+
+  it("recovers running jobs on boot", async () => {
+    // Engine 1 "crashes" while dev-backend is running: the dev already edited the worktree.
+    let release!: (o: RunOutcome) => void;
+    const hung = new Promise<RunOutcome>((r) => { release = r; });
+    const s1 = setup(happy({
+      "dev-backend/work": (c) => { fs.writeFileSync(path.join(c.cwd, "backend.txt"), "work\n"); return hung as never; },
+    }, [S1]));
+    const { project } = mkProject(s1.repo);
+    const task = await s1.engine.createTask({ projectId: project.id, title: "Recover me", idea: "i" });
+    await s1.engine.runUntilIdle();
+    await s1.engine.lock(task.id);
+    void s1.engine.runUntilIdle();
+    await until(() => s1.runner.calls.some((c) => c.role === "dev-backend"));
+    const devJob = s1.repo.listJobs({ taskId: task.id, status: "running" })[0]!;
+    expect(devJob.role).toBe("dev-backend");
+
+    // Boot: a new engine on the same database.
+    const s2 = setup(happy({ "dev-backend/work": () => done() }, [S1]), { repo: s1.repo, dataDir: s1.dataDir });
+    await s2.engine.recover();
+    expect(s2.repo.getJob(devJob.id)).toMatchObject({ status: "queued", attempts: devJob.attempts + 1 });
+    const wt = s2.repo.getTask(task.id)!.worktree_path!;
+    expect(g(wt, "status", "--porcelain")).toContain("backend.txt"); // uncommitted work intact
+    await s2.engine.runUntilIdle();
+    expect(s2.runner.calls.filter((c) => c.role === "dev-backend")).toHaveLength(1);
+
+    // The crashed engine's run finally returns: it is superseded and dropped.
+    release(done());
+    await sleep(100);
+    await s1.engine.stop();
+    expect(s2.repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+    expect(branchLog(wt).filter((s) => /^atrium: s1:/.test(s))).toHaveLength(1);
+    expect(s2.repo.listDecisions({ taskId: task.id })).toHaveLength(1);
+    expect(types(s2.repo, task.id).some((e) => e.type === "stale_result_dropped")).toBe(true);
+    expect(s2.repo.getJob(devJob.id)!.commit_sha).toMatch(/^[0-9a-f]{40}$/);
+  }, 60_000);
+
+  it("recover re-runs side effects that never completed", async () => {
+    const { repo, engine } = setup(happy({}, [S1]));
+    const { project } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "Outbox", idea: "i" });
+    await engine.runUntilIdle();
+    // Simulate a crash right after the lock transaction committed: effects pending, none executed.
+    repo.db.transaction(() => {
+      repo.updateTask(task.id, { stage: "planning" });
+      repo.insertJob({ taskId: task.id, role: "architect", mode: "work", input: {}, runner: "claude-cli" });
+      repo.insertEffect({ taskId: task.id, payload: { ensureWorktree: true, writeSpec: true, snapshot: "planning" } });
+    })();
+    await engine.tick();
+    expect(repo.listRuns(repo.listJobs({ taskId: task.id, status: "queued" })[0]!.id)).toHaveLength(0); // blocked by pending effect
+    await engine.recover();
+    expect(repo.listEffects({ taskId: task.id, status: "pending" })).toHaveLength(0);
+    expect(repo.getTask(task.id)!.worktree_path).toBeTruthy();
+    await engine.runUntilIdle();
+    expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+  }, 60_000);
+
+  it("escalation flow", async () => {
+    const { repo, engine } = setup(happy({
+      "dev-backend/work": (_c, k) => (k === 1 ? ok({ status: "blocked", summary: "need a db choice" }) : undefined),
+    }, [S1]));
+    const { project } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "Esc", idea: "i" });
+    await engine.runUntilIdle();
+    await engine.lock(task.id);
+    await engine.runUntilIdle();
+
+    const coord = repo.listJobs({ taskId: task.id }).find((j) => j.role === "coordinator")!;
+    expect(coord).toMatchObject({ mode: "summarize_blocker", status: "done" });
+    const [d] = repo.listDecisions({ taskId: task.id });
+    expect(d).toMatchObject({ kind: "escalation", status: "open" });
+    expect(JSON.parse(d!.card_json).title).toBe("Blocked");
+    expect(JSON.parse(d!.resume_job_json!)).toMatchObject({ role: "dev-backend", mode: "work" });
+    expect(repo.listJobs({ taskId: task.id, status: "queued" })).toHaveLength(0); // task paused
+
+    const lockBefore = await engine.lock(task.id);
+    expect(lockBefore.ok).toBe(false); // events other than the answer are refused while open
+
+    expect((await engine.answerDecision(d!.id, "use sqlite")).ok).toBe(true);
+    expect(repo.getDecision(d!.id)).toMatchObject({ status: "answered" });
+    expect(JSON.parse(repo.getDecision(d!.id)!.answer_json!)).toEqual({ answer: "use sqlite" });
+    const [resumed] = repo.listJobs({ taskId: task.id, status: "queued" });
+    expect(resumed).toMatchObject({ role: "dev-backend", mode: "work", subtask_id: JSON.parse(d!.resume_job_json!).subtaskId });
+    expect(JSON.parse(resumed!.input_json).ownerAnswer).toBe("use sqlite");
+    await engine.runUntilIdle();
+    expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+  }, 60_000);
+
+  it("a commit touching denied paths is fed back as a blocker finding", async () => {
+    const { repo, engine, runner } = setup(happy({
+      "dev-backend/work": (c, k) => {
+        if (k === 1) { fs.writeFileSync(path.join(c.cwd, ".env"), "SECRET=1\n"); return done(); }
+        fs.writeFileSync(path.join(c.cwd, "ok.txt"), "ok\n"); return done();
+      },
+    }, [S1]));
+    const { project } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "Deny", idea: "i" });
+    await engine.runUntilIdle();
+    await engine.lock(task.id);
+    await engine.runUntilIdle();
+    expect(runner.calls.map((c) => `${c.role}/${c.mode}`).filter((x) => x.startsWith("dev") || x === "qa/work"))
+      .toEqual(["dev-backend/work", "dev-backend/work", "qa/work"]);
+    const devJobs = repo.listJobs({ taskId: task.id }).filter((j) => j.role === "dev-backend");
+    const findings = JSON.parse(devJobs[1]!.input_json).findings;
+    expect(findings[0]).toMatchObject({ severity: "blocker", file: ".env" });
+    expect(findings[0].message).toContain(".env");
+    const wt = repo.getTask(task.id)!.worktree_path!;
+    expect(fs.existsSync(path.join(wt, ".env"))).toBe(false);
+    expect(branchLog(wt).filter((s) => /^atrium: s1:/.test(s))).toEqual(["atrium: s1: API (rework 1)"]);
+    expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+  }, 60_000);
+
+  it("a commit that throws escalates instead of crashing", async () => {
+    const { repo, bus, runner } = setup(happy({}, [S1]));
+    const engine = new Engine({
+      repo, bus, runner, gh: fakeGh, now: () => T0, dataDir: path.join(tmp, `data${n++}`),
+      commit: async () => { throw new Error("could not restore blocked path x"); },
+    });
+    engines.push(engine);
+    const { project } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "Throw", idea: "i" });
+    await engine.runUntilIdle();
+    await engine.lock(task.id);
+    await engine.runUntilIdle();
+    const [d] = repo.listDecisions({ taskId: task.id, status: "open" });
+    expect(d).toMatchObject({ kind: "escalation" });
+    expect(JSON.parse(d!.card_json).context).toContain("could not restore");
+    expect(JSON.parse(d!.resume_job_json!)).toMatchObject({ role: "dev-backend" });
+    expect(repo.listJobs({ taskId: task.id, status: "queued" })).toHaveLength(0);
+    expect(repo.listSubtasks(task.id)[0]!.step_index).toBe(0);
+  }, 60_000);
+
+  it("concurrency 1: two queued jobs never overlap; concurrency 2 runs two at once", async () => {
+    const slow: Script = async () => { await sleep(60); return done({ specMarkdown: "x", readyToLock: false }); };
+    const a = setup(slow);
+    const pa = mkProject(a.repo).project;
+    await a.engine.createTask({ projectId: pa.id, title: "A", idea: "i" });
+    await a.engine.createTask({ projectId: pa.id, title: "B", idea: "i" });
+    await a.engine.runUntilIdle();
+    expect(a.runner.calls).toHaveLength(2);
+    expect(a.runner.maxActive).toBe(1);
+
+    const b = setup(slow, { concurrency: 2 });
+    const pb = mkProject(b.repo).project;
+    await b.engine.createTask({ projectId: pb.id, title: "A", idea: "i" });
+    await b.engine.createTask({ projectId: pb.id, title: "B", idea: "i" });
+    await b.engine.tick();
+    expect(b.runner.calls).toHaveLength(2);
+    expect(b.runner.maxActive).toBe(2);
+  });
+
+  it("concurrency 2 never runs two jobs of the same task at once", async () => {
+    const { repo, engine, runner } = setup(async () => { await sleep(40); return done({ specMarkdown: "x", readyToLock: false }); }, { concurrency: 2 });
+    const { project } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "A", idea: "i" });
+    repo.insertJob({ taskId: task.id, role: "po", mode: "refine", input: {}, runner: "claude-cli" });
+    await engine.runUntilIdle();
+    expect(runner.calls).toHaveLength(2);
+    expect(runner.maxActive).toBe(1);
+  });
+
+  it("guardrails pause jobs before the cap", async () => {
+    const { repo, engine, runner, clock } = setup(() => done({ specMarkdown: "x", readyToLock: false }));
+    const { project } = mkProject(repo);
+    const a = await engine.createTask({ projectId: project.id, title: "A", idea: "i" });
+    const b = await engine.createTask({ projectId: project.id, title: "B", idea: "i" });
+    const seedRuns = (taskId: string, count: number, firstMinAgo: number) => {
+      const j = repo.insertJob({ taskId, role: "po", mode: "refine", input: {}, runner: "claude-cli" });
+      repo.updateJob(j.id, { status: "done" });
+      for (let i = 0; i < count; i++) {
+        repo.insertRun({ jobId: j.id, runner: "claude-cli", startedAt: new Date(clock.t.getTime() - (firstMinAgo - i) * 60_000).toISOString() });
+      }
+    };
+    seedRuns(a.id, 10, 60); // oldest 60 minutes ago
+    await engine.tick();
+    const aJob = repo.listJobs({ taskId: a.id }).find((j) => j.status !== "done")!;
+    expect(aJob).toMatchObject({ status: "waiting_runner", wait_reason: "budget:task" });
+    expect(aJob.not_before).toBe(new Date(clock.t.getTime() - 60 * 60_000 + 5 * 3600_000).toISOString());
+    expect(runner.calls).toHaveLength(1); // task B still ran
+    expect(repo.listJobs({ taskId: b.id }).filter((j) => j.status === "done")).toHaveLength(1);
+    expect(agentActivity(repo, clock.t).guardrails).toEqual({ runsThisWindow: 11, maxRunsPerWindow: 25, runsThisWeek: 11, maxRunsPerWeek: 150 });
+
+    // 25 runs globally -> every job waits with budget:window
+    seedRuns(b.id, 14, 30);
+    const c = await engine.createTask({ projectId: project.id, title: "C", idea: "i" });
+    await engine.tick();
+    expect(runner.calls).toHaveLength(1);
+    const cJob = repo.listJobs({ taskId: c.id })[0]!;
+    expect(cJob).toMatchObject({ status: "waiting_runner", wait_reason: "budget:window" });
+
+    // after the window rolls, the jobs run again
+    clock.t = new Date(clock.t.getTime() + 5 * 3600_000);
+    await engine.runUntilIdle();
+    expect(repo.listJobs({ taskId: c.id })[0]!.status).toBe("done");
+  });
+
+  it("checkGuardrails: weekly cap", () => {
+    const repo = new Repo(openDb(":memory:"));
+    const { project } = mkProject(repo);
+    const t = repo.insertTask({ projectId: project.id, title: "W", idea: "i", pipelineId: "sdlc", pipelineVersion: 1 });
+    const j = repo.insertJob({ taskId: t.id, role: "po", mode: "refine", input: {}, runner: "claude-cli" });
+    for (let i = 0; i < 150; i++) {
+      repo.insertRun({ jobId: j.id, runner: "claude-cli", startedAt: new Date(T0.getTime() - (6 * 24 * 60 - i * 30) * 60_000).toISOString() });
+    }
+    const r = checkGuardrails(repo, repo.getJob(j.id) as JobRow, T0);
+    expect(r).toEqual({ ok: false, reason: "budget:week", until: new Date(T0.getTime() - 6 * 24 * 3600_000 + 7 * 24 * 3600_000) });
+    expect(checkGuardrails(repo, j, new Date(T0.getTime() + 3 * 24 * 3600_000))).toEqual({ ok: true });
+  });
+
+  it("agentActivity reports working, queued and idle roles", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const { repo, engine, clock } = setup(async () => { await gate; return done({ specMarkdown: "x", readyToLock: false }); });
+    const { project } = mkProject(repo);
+    const a = await engine.createTask({ projectId: project.id, title: "A", idea: "i" });
+    repo.insertJob({ taskId: a.id, role: "architect", mode: "work", input: {}, runner: "claude-cli" });
+    const p = engine.tick();
+    await until(() => repo.listJobs({ status: "running" }).length === 1);
+    const act = engine.agentActivity();
+    expect(act.roles).toHaveLength(11);
+    expect(act.roles.find((r) => r.role === "po")).toMatchObject({ state: "working", taskId: a.id, since: clock.t.toISOString() });
+    expect(act.roles.find((r) => r.role === "architect")).toMatchObject({ state: "queued", taskId: a.id });
+    expect(act.counts).toEqual({ working: 1, queued: 1, waiting: 0, idle: 9 });
+    release();
+    await p;
+  });
+
+  it("start() polls and wakes on enqueue; stop() halts", async () => {
+    const { repo, engine } = setup(() => done({ specMarkdown: "x", readyToLock: false }));
+    const { project } = mkProject(repo);
+    engine.start();
+    const t = await engine.createTask({ projectId: project.id, title: "A", idea: "i" });
+    await until(() => repo.listJobs({ taskId: t.id })[0]?.status === "done");
+    await engine.stop();
+  });
+});
