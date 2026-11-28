@@ -2,7 +2,9 @@ import { spawn } from "node:child_process";
 import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import { detectLimit } from "./limits";
+import { buildChildEnv } from "./env";
 import type { RunOutcome, RunRequest, Runner } from "./types";
 
 export interface ClaudeCliOptions {
@@ -12,6 +14,8 @@ export interface ClaudeCliOptions {
   promptDir: string;
   /** Grace between SIGTERM and SIGKILL on timeout (default 5000). */
   killGraceMs?: number;
+  /** Extra env var names always allowed through (owner config, tests); see runners/env.ts. */
+  passEnv?: string[];
 }
 
 const KILL_GRACE_MS = 5000;
@@ -27,6 +31,18 @@ export class ClaudeCliRunner implements Runner {
 
   constructor(private readonly opts: ClaudeCliOptions) {
     this.bin = opts.bin ?? "claude";
+  }
+
+  private version: Promise<string | null> | undefined;
+  /** `claude --version`, cached per runner; null when it cannot be read. */
+  cliVersion(): Promise<string | null> {
+    this.version ??= new Promise((resolve) => {
+      execFile(this.bin, ["--version"], { timeout: 10_000, env: buildChildEnv(this.opts.passEnv ?? []) }, (err, stdout) => {
+        const v = String(stdout ?? "").trim().split("\n")[0];
+        resolve(err || !v ? null : v.slice(0, 100));
+      });
+    });
+    return this.version;
   }
 
   async run(req: RunRequest): Promise<RunOutcome> {
@@ -47,9 +63,8 @@ export class ClaudeCliRunner implements Runner {
       "--disallowedTools", req.disallowedTools.join(","),
       "--strict-mcp-config",
     ];
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    delete env.ANTHROPIC_API_KEY;
-    delete env.CLAUDE_CONFIG_DIR;
+    // Allow-list only (never ANTHROPIC_API_KEY / CLAUDE_CONFIG_DIR from the parent).
+    const env = buildChildEnv([...(this.opts.passEnv ?? []), ...(req.projectEnv ?? [])]);
     if (this.opts.isolation === "setting-sources") {
       args.push("--setting-sources", "project,local");
     } else {
@@ -129,7 +144,9 @@ export class ClaudeCliRunner implements Runner {
           return finish({ kind: "error", message: "unparseable claude output", raw });
         }
         const usage = parsed.usage && typeof parsed.usage === "object" ? parsed.usage : undefined;
-        finish({ kind: "ok", text, raw, ...(usage ? { usage } : {}), durationMs });
+        const mu = (parsed as { modelUsage?: unknown }).modelUsage;
+        const modelObserved = mu && typeof mu === "object" ? Object.keys(mu)[0] : undefined;
+        finish({ kind: "ok", text, raw, ...(usage ? { usage } : {}), ...(modelObserved ? { modelObserved } : {}), durationMs });
       });
 
       child.stdin.end(req.user);

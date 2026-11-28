@@ -20,7 +20,8 @@ const req = (over: Partial<RunRequest> = {}): RunRequest => ({
   ...over,
 });
 const runner = (over = {}) =>
-  new ClaudeCliRunner({ bin: FAKE, isolation: "setting-sources", promptDir: join(dir, "prompts"), ...over });
+  new ClaudeCliRunner({ bin: FAKE, isolation: "setting-sources", promptDir: join(dir, "prompts"), passEnv: FAKE_ENV, ...over });
+const FAKE_ENV = ["FAKE_CLAUDE_SCENARIO", "FAKE_CLAUDE_ARGV_FILE", "FAKE_CLAUDE_PID_FILE"];
 const scenario = (s: string) => (process.env.FAKE_CLAUDE_SCENARIO = s);
 const argv = () => JSON.parse(readFileSync(argvFile, "utf8"));
 
@@ -73,6 +74,31 @@ describe("ClaudeCliRunner", () => {
     process.env.ANTHROPIC_API_KEY = "sk-should-not-leak";
     await runner().run(req());
     expect(argv().hasApiKey).toBe(false);
+  });
+
+  it("child env is an allow-list: canaries absent, declared project env passes", async () => {
+    process.env.AWS_SECRET_ACCESS_KEY = "canary-aws";
+    process.env.GH_TOKEN = "canary-gh";
+    process.env.PROJECT_DB_URL = "declared";
+    try {
+      await runner().run(req({ projectEnv: ["PROJECT_DB_URL", "ANTHROPIC_API_KEY"] }));
+    } finally {
+      delete process.env.AWS_SECRET_ACCESS_KEY; delete process.env.GH_TOKEN; delete process.env.PROJECT_DB_URL;
+    }
+    const keys: string[] = argv().envKeys;
+    expect(keys).not.toContain("AWS_SECRET_ACCESS_KEY");
+    expect(keys).not.toContain("GH_TOKEN");
+    expect(keys).not.toContain("ANTHROPIC_API_KEY");
+    expect(keys).toContain("PROJECT_DB_URL");
+    expect(keys).toContain("PATH");
+    for (const k of keys.filter((x) => !x.startsWith("__CF_"))) expect(["PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL", "PROJECT_DB_URL", ...FAKE_ENV]).toContain(k);
+  });
+
+  it("reports provenance: observed model and cli version", async () => {
+    const o = await runner().run(req());
+    expect(o).toMatchObject({ kind: "ok", modelObserved: "claude-fake-model" });
+    expect(await runner().cliVersion()).toBe("9.9.9 (Fake Claude)");
+    expect(await runner({ bin: join(dir, "missing") }).cliVersion()).toBeNull();
   });
 
   it("returns ok with result text and usage", async () => {

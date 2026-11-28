@@ -18,7 +18,9 @@ export interface SubtaskSpec { key: string; title: string; description: string;
 export interface DecisionCard { title: string; context: string;
   options: { label: string; tradeoffs: string }[]; recommendation: string }
 export interface ProjectSettings { commands: { setup?: string; test: string; lint?: string };
-  deniedPaths: string[]; defaultBranch: string }
+  deniedPaths: string[]; defaultBranch: string;
+  /** Extra env var NAMES passed to project commands and agent runs (allow-list; see runners/env.ts). */
+  env?: string[] }
 export interface JobSpec { role: Role; mode: JobMode; subtaskId?: string; input: Record<string, unknown> }
 
 export const ROLES: readonly Role[] = [

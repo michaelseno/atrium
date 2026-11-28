@@ -198,7 +198,7 @@ describe("Engine", () => {
     process.env.FAKE_CLAUDE_SCENARIO = "limit_with_reset";
     try {
       const dir = path.join(tmp, `cli${n++}`);
-      const cli = new ClaudeCliRunner({ bin: FAKE, isolation: "setting-sources", promptDir: path.join(dir, "prompts") });
+      const cli = new ClaudeCliRunner({ bin: FAKE, isolation: "setting-sources", promptDir: path.join(dir, "prompts"), passEnv: ["FAKE_CLAUDE_SCENARIO"] });
       const { repo, engine, clock } = setup(cli);
       const { project } = mkProject(repo);
       const task = await engine.createTask({ projectId: project.id, title: "T", idea: "i" });

@@ -137,6 +137,20 @@ describe("guardedCommit", () => {
 });
 
 describe("runVerification", () => {
+  it("project commands get an allow-listed env: canaries absent, declared names pass", async () => {
+    const wt = await wtFor();
+    process.env.AWS_SECRET_ACCESS_KEY = "canary-aws"; process.env.GH_TOKEN = "canary-gh"; process.env.PROJECT_DB_URL = "declared";
+    try {
+      const r = await runVerification(wt.path, { ...settings, env: ["PROJECT_DB_URL"], commands: { test: "env" } });
+      expect(r.passed).toBe(true);
+      expect(r.output).not.toContain("canary-aws");
+      expect(r.output).not.toContain("canary-gh");
+      expect(r.output).toContain("PROJECT_DB_URL=declared");
+      expect(r.output).toMatch(/^PATH=/m);
+    } finally {
+      delete process.env.AWS_SECRET_ACCESS_KEY; delete process.env.GH_TOKEN; delete process.env.PROJECT_DB_URL;
+    }
+  });
   it("passes when test passes", async () => {
     const wt = await wtFor();
     const r = await runVerification(wt.path, { ...settings, commands: { test: "echo fine", lint: "echo linted" } });

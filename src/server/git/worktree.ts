@@ -5,6 +5,7 @@ import picomatch from "picomatch";
 import type { ProjectSettings } from "../domain/types";
 import type { Project } from "../projects/registry";
 import { git } from "./git";
+import { buildChildEnv } from "../runners/env";
 
 const VERIFY_TIMEOUT_MS = 20 * 60 * 1000;
 const OUTPUT_TAIL = 4000;
@@ -20,9 +21,9 @@ interface ShellResult { code: number | null; output: string; timedOut: boolean }
  * The child gets its own process group so a timeout kills the whole tree. Resolution does not depend on
  * pipe EOF: a descendant that keeps stdout open cannot hang us past the timeout or past a clean exit.
  */
-function runShell(cmd: string, cwd: string, timeoutMs: number): Promise<ShellResult> {
+function runShell(cmd: string, cwd: string, timeoutMs: number, projectEnv: string[] = []): Promise<ShellResult> {
   return new Promise((resolve) => {
-    const child = spawn("/bin/sh", ["-c", cmd], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("/bin/sh", ["-c", cmd], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: buildChildEnv(projectEnv) });
     let output = "";
     let done = false;
     let timer: NodeJS.Timeout | undefined;
@@ -73,12 +74,12 @@ export async function identityArgs(wt: string): Promise<string[]> {
 }
 
 /** Runs setup unless its marker (kept in the worktree's git dir, never in the working tree) exists. */
-async function ensureSetup(wtPath: string, setup: string | undefined): Promise<void> {
+async function ensureSetup(wtPath: string, setup: string | undefined, projectEnv: string[] = []): Promise<void> {
   if (!setup) return;
   const gitDir = (await mustGit(wtPath, ["rev-parse", "--absolute-git-dir"])).trim();
   const marker = path.join(gitDir, SETUP_MARKER);
   if (fs.existsSync(marker)) return;
-  const r = await runShell(setup, wtPath, VERIFY_TIMEOUT_MS);
+  const r = await runShell(setup, wtPath, VERIFY_TIMEOUT_MS, projectEnv);
   if (r.timedOut || r.code !== 0) {
     throw new Error(`setup command failed${r.timedOut ? " (timed out)" : ""}: ${r.output.slice(-OUTPUT_TAIL)}`);
   }
@@ -101,7 +102,7 @@ export async function createTaskWorktree(
   if (fs.existsSync(path.join(wtPath, ".git"))) {
     const head = await git(wtPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
     if (head.code === 0) {
-      await ensureSetup(wtPath, setup);
+      await ensureSetup(wtPath, setup, project.settings.env);
       return { path: wtPath, branch: head.stdout.trim() };
     }
     // Possibly transient (moved repo, dubious ownership) and may hold uncommitted agent work: never delete, move aside.
@@ -126,7 +127,7 @@ export async function createTaskWorktree(
   if (branchExists) await mustGit(repo, ["worktree", "add", wtPath, branch]);
   else await mustGit(repo, ["worktree", "add", "--no-track", "-b", branch, wtPath, base]);
 
-  await ensureSetup(wtPath, setup);
+  await ensureSetup(wtPath, setup, project.settings.env);
   return warning ? { path: wtPath, branch, warning } : { path: wtPath, branch };
 }
 
@@ -250,7 +251,7 @@ export async function runVerification(
   const cmds = [s.commands.test, ...(s.commands.lint ? [s.commands.lint] : [])];
   let passed = true;
   for (const cmd of cmds) {
-    const r = await runShell(cmd, wt, Math.max(1, deadline - Date.now()));
+    const r = await runShell(cmd, wt, Math.max(1, deadline - Date.now()), s.env);
     output += `$ ${cmd}\n${r.output}\n`;
     if (r.timedOut) { output += "\n[verification timed out and was killed]\n"; passed = false; break; }
     if (r.code !== 0) { passed = false; break; }

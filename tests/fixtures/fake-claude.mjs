@@ -3,6 +3,8 @@
 import { writeFileSync, readFileSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
 
+if (process.argv.includes("--version")) { process.stdout.write("9.9.9 (Fake Claude)\n"); process.exit(0); }
+
 const scenario = process.env.FAKE_CLAUDE_SCENARIO ?? "ok";
 const argvFile = process.env.FAKE_CLAUDE_ARGV_FILE;
 let stdin = "";
@@ -23,13 +25,14 @@ process.stdin.on("end", () => {
         promptFile: pf,
         hasApiKey: "ANTHROPIC_API_KEY" in process.env,
         configDir: process.env.CLAUDE_CONFIG_DIR ?? null,
+        envKeys: Object.keys(process.env).sort(),
       }),
     );
   }
   const out = (o) => process.stdout.write(JSON.stringify(o));
   switch (scenario) {
     case "ok":
-      out({ type: "result", is_error: false, result: "hello from fake", usage: { input_tokens: 10, output_tokens: 5 } });
+      out({ type: "result", is_error: false, result: "hello from fake", usage: { input_tokens: 10, output_tokens: 5 }, modelUsage: { "claude-fake-model": {} } });
       break;
     case "limit_with_reset":
       out({ type: "result", is_error: true, result: "Claude AI usage limit reached|1900000000" });
