@@ -13,10 +13,21 @@ export interface Task {
 }
 export interface Subtask {
   id: string; taskId: string; key: string; title: string; spec: string; area: string; stage: string;
+  loopCount?: number; stepIndex?: number;
 }
 export interface Decision {
   id: string; taskId: string; subtaskId: string | null; kind: "escalation" | "final_approval"; card: unknown;
   status: "open" | "answered" | "invalidated"; answer: string | null; createdAt: string; answeredAt: string | null;
+  /** final_approval only: the commit that passed final verification. */
+  reviewedSha?: string | null;
+}
+export interface EscalationCard {
+  title: string; context: string; recommendation: string;
+  options: { label: string; tradeoffs: string; action?: "retry" | "cancel" }[];
+}
+export interface Run {
+  id: string; jobId: string; runner: string; startedAt: string; endedAt: string | null; exitCode: number | null;
+  rawOutput: string | null; status: string; modelObserved?: string | null;
 }
 export interface TaskEvent { id: number; taskId: string | null; type: string; payload: unknown; createdAt: string }
 export interface Message {
@@ -92,3 +103,8 @@ export const listOpenDecisions = () =>
   request<{ decisions: (Decision & { taskTitle: string })[] }>("GET", "/api/decisions?status=open").then((r) => r.decisions);
 export const listRunners = () => request<{ runners: Runner[] }>("GET", "/api/runners").then((r) => r.runners);
 export const getActivity = () => request<AgentActivity>("GET", "/api/agents/activity");
+export const approve = (id: string) => request<{ ok: true }>("POST", `/api/tasks/${enc(id)}/approve`);
+export const sendBack = (id: string, notes: string) => request<{ ok: true }>("POST", `/api/tasks/${enc(id)}/send-back`, { notes });
+export const answerDecision = (id: string, answer: string) =>
+  request<{ ok: true }>("POST", `/api/decisions/${enc(id)}/answer`, { answer });
+export const getRun = (id: string) => request<{ run: Run }>("GET", `/api/runs/${enc(id)}`).then((r) => r.run);
