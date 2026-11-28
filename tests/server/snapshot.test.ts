@@ -103,6 +103,60 @@ describe("snapshot", () => {
     expect(s.github.openPrs).toHaveLength(2);
   });
 
+  it("falls back to HEAD when local base branch is missing", async () => {
+    const { dir, origin } = mkRepo();
+    const other = path.join(tmp, "other2");
+    sh(tmp, "clone", "-q", origin, other);
+    fs.writeFileSync(path.join(other, "c.txt"), "c");
+    sh(other, "add", "."); sh(other, "commit", "-qm", "more"); sh(other, "push", "-q", "origin", "main");
+    sh(dir, "checkout", "-q", "-b", "feat");
+    sh(dir, "branch", "-q", "-D", "main");
+    const s = await buildSnapshot(proj(dir), { gh: okGh({}) });
+    expect(s.divergence.behindBy).toBe(1);
+    expect(s.warnings.some((w) => /behind/i.test(w))).toBe(true);
+    expect(s.warnings.some((w) => w.includes("Cannot compare"))).toBe(false);
+  });
+
+  it("warns when origin base ref is missing", async () => {
+    const { dir } = mkRepo(false);
+    const s = await buildSnapshot(proj(dir, null), { gh: okGh({}) });
+    expect(s.warnings.some((w) => w.startsWith("Cannot compare main with origin/main:"))).toBe(true);
+    expect(s.divergence).toEqual({ behindBy: 0, aheadBy: 0 });
+  });
+
+  it("fetch failure becomes a warning", async () => {
+    const { dir, origin } = mkRepo();
+    fs.rmSync(origin, { recursive: true, force: true });
+    const s = await buildSnapshot(proj(dir), { gh: okGh({}) });
+    expect(s.warnings.some((w) => w.startsWith("git fetch origin failed"))).toBe(true);
+  });
+
+  it("malformed gh JSON -> unavailable", async () => {
+    const { dir } = mkRepo();
+    const s = await buildSnapshot(proj(dir), { gh: async () => ({ stdout: "not json{", code: 0 }) });
+    expect(s.github.available).toBe(false);
+    expect(s.warnings.some((w) => w.includes("GitHub unavailable"))).toBe(true);
+  });
+
+  it("partial gh failure is all-or-nothing", async () => {
+    const { dir } = mkRepo();
+    const gh: GhExec = async (args) =>
+      args[0] === "run" ? { stdout: "", code: 1 } : { stdout: JSON.stringify([{ number: 1, title: "x", headRefName: "b", labels: [], updatedAt: "" }]), code: 0 };
+    const s = await buildSnapshot(proj(dir), { gh });
+    expect(s.github.available).toBe(false);
+    expect(s.github.issues).toEqual([]);
+    expect(s.github.openPrs).toEqual([]);
+  });
+
+  it("caps instructions at 50KB", async () => {
+    const { dir } = mkRepo();
+    fs.writeFileSync(path.join(dir, "CLAUDE.md"), "x".repeat(80 * 1024));
+    const s = await buildSnapshot(proj(dir), { gh: okGh({}) });
+    expect(s.local.instructions!.length).toBeLessThan(51 * 1024);
+    expect(s.local.instructions).toContain("[truncated]");
+    expect(s.warnings.some((w) => w.includes("truncated"))).toBe(true);
+  });
+
   it("summary is bounded", async () => {
     const { dir } = mkRepo();
     const many = Array.from({ length: 400 }, (_, i) => ({ number: i, title: "t".repeat(60) + i, headRefName: "b" }));

@@ -29,6 +29,9 @@ export const defaultGh: GhExec = (args) =>
     });
   });
 
+const FETCH_TIMEOUT_MS = 60_000;
+const MAX_INSTRUCTIONS_BYTES = 50 * 1024;
+
 const STOP = new Set(["this", "that", "with", "from", "have", "will", "into", "when", "then", "than", "them",
   "they", "their", "there", "about", "should", "would", "could", "which", "what", "your", "also", "make", "need", "some"]);
 
@@ -72,7 +75,16 @@ export async function buildSnapshot(project: Project, opts: { gh?: GhExec; taskT
   const cwd = project.path;
   const warnings: string[] = [];
 
-  const fetch = await git(cwd, ["fetch", "--quiet", "origin"]).catch((e: Error) => ({ code: 1, stderr: e.message, stdout: "" }));
+  // git() already sets GIT_TERMINAL_PROMPT=0; add a timeout here so a hung remote cannot stall the snapshot.
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<{ code: number; stderr: string; stdout: string }>((resolve) => {
+    timer = setTimeout(() => resolve({ code: 1, stderr: "fetch timed out", stdout: "" }), FETCH_TIMEOUT_MS);
+  });
+  const fetch = await Promise.race([
+    git(cwd, ["fetch", "--quiet", "origin"]).catch((e: Error) => ({ code: 1, stderr: e.message, stdout: "" })),
+    timeout,
+  ]);
+  clearTimeout(timer);
   if (fetch.code !== 0) warnings.push(`git fetch origin failed: ${fetch.stderr.trim().split("\n")[0] || "unknown error"}`);
 
   const branch = (await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
@@ -86,14 +98,25 @@ export async function buildSnapshot(project: Project, opts: { gh?: GhExec; taskT
 
   let instructions: string | null = null;
   for (const f of ["CLAUDE.md", "AGENTS.md"]) {
-    try { instructions = fs.readFileSync(path.join(cwd, f), "utf8"); break; } catch { /* try next */ }
+    try {
+      const buf = fs.readFileSync(path.join(cwd, f));
+      instructions = buf.subarray(0, MAX_INSTRUCTIONS_BYTES).toString("utf8");
+      if (buf.length > MAX_INSTRUCTIONS_BYTES) {
+        instructions += "\n…[truncated]";
+        warnings.push(`${f} truncated to ${MAX_INSTRUCTIONS_BYTES} bytes`);
+      }
+      break;
+    } catch { /* try next */ }
   }
 
   // Divergence of the local base branch vs origin's.
   const base = project.settings.defaultBranch;
   let behindBy = 0, aheadBy = 0;
-  const lr = await git(cwd, ["rev-list", "--left-right", "--count", `${base}...origin/${base}`]);
-  if (lr.code === 0) {
+  let lr = await git(cwd, ["rev-list", "--left-right", "--count", `${base}...origin/${base}`]);
+  if (lr.code !== 0) lr = await git(cwd, ["rev-list", "--left-right", "--count", `HEAD...origin/${base}`]);
+  if (lr.code !== 0) {
+    warnings.push(`Cannot compare ${base} with origin/${base}: ${lr.stderr.trim().split("\n")[0] || "unknown error"}`);
+  } else {
     const [a, b] = lr.stdout.trim().split(/\s+/).map(Number);
     aheadBy = a || 0; behindBy = b || 0;
   }
