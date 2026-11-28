@@ -41,8 +41,12 @@ export function checkGuardrails(repo: Repo, job: JobRow, now: Date): GuardrailRe
 }
 
 export type ActivityState = "working" | "queued" | "waiting" | "idle";
+/** Why a job is in `waiting_runner`: a usage guardrail or a runner rate limit. */
+export type WaitReason = "budget:task" | "budget:window" | "budget:week" | "limit";
+const WAIT_REASONS: readonly string[] = ["budget:task", "budget:window", "budget:week", "limit"];
 export interface AgentActivity {
-  roles: { role: Role; state: ActivityState; taskId?: string; since?: string }[];
+  /** `reason` / `notBefore` (ISO) only on `waiting` entries: why and until when the work waits. */
+  roles: { role: Role; state: ActivityState; taskId?: string; since?: string; reason?: WaitReason; notBefore?: string }[];
   counts: { working: number; queued: number; waiting: number; idle: number };
   guardrails: { runsThisWindow: number; maxRunsPerWindow: number; runsThisWeek: number; maxRunsPerWeek: number };
 }
@@ -63,6 +67,10 @@ export function agentActivity(repo: Repo, now: Date = new Date()): AgentActivity
     const since = j.status === "running" ? (repo.listRuns(j.id).at(-1)?.started_at ?? j.created_at) : j.created_at;
     const e: AgentActivity["roles"][number] = { role, state: stateOf[j.status]!, since };
     if (j.task_id) e.taskId = j.task_id;
+    if (j.status === "waiting_runner") {
+      if (j.wait_reason && WAIT_REASONS.includes(j.wait_reason)) e.reason = j.wait_reason as WaitReason;
+      if (j.not_before) e.notBefore = j.not_before;
+    }
     return e;
   });
   const counts = { working: 0, queued: 0, waiting: 0, idle: 0 };

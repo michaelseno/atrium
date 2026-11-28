@@ -6,6 +6,7 @@
  * Engine-backed routes answer 503 until step 5 completes.
  */
 import fs from "node:fs";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { openDb } from "./db/connection";
@@ -24,30 +25,64 @@ function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
+/** Breaking a stale lock is serialized by this short-lived mutex; one older than this is itself stale. */
+const BREAK_STALE_MS = 10_000;
+const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const readOrNull = (f: string) => { try { return fs.readFileSync(f, "utf8"); } catch { return null; } };
+
 /**
- * Take `<dataDir>/atrium.lock` exclusively (O_EXCL). A lock held by a live pid refuses the start;
- * a stale one (dead pid / unreadable) is replaced. Returns the release function.
+ * Take `<dataDir>/atrium.lock` exclusively. The lock holds `<pid> <nonce>` and is created atomically
+ * (unique temp file + link(), which fails if the lock exists). A lock whose pid is alive refuses the start.
+ * A stale one (dead pid / unreadable) is removed only under the `atrium.lock.breaking` mutex and only if it
+ * still has the exact content judged stale, so two starters racing on the same stale lock cannot both win
+ * or delete each other's lock. release() removes the lock only if it still holds this pid AND nonce.
  */
 export function acquireLock(dataDir: string): () => void {
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, LOCK_FILE);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      fs.writeFileSync(file, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
-      return () => {
-        try { if (fs.readFileSync(file, "utf8").trim() === String(process.pid)) fs.unlinkSync(file); } catch { /* already gone */ }
-      };
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      let pid = NaN;
-      try { pid = Number.parseInt(fs.readFileSync(file, "utf8").trim(), 10); } catch { /* vanished meanwhile */ }
+  const breaking = `${file}.breaking`;
+  const mine = `${process.pid} ${randomBytes(16).toString("hex")}\n`;
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, mine, { flag: "wx", mode: 0o600 });
+  try {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        fs.linkSync(tmp, file);
+        return () => { if (readOrNull(file) === mine) { try { fs.unlinkSync(file); } catch { /* gone */ } } };
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      }
+      const seen = readOrNull(file);
+      if (seen === null) continue; // vanished meanwhile: retry the link
+      const pid = Number.parseInt(seen.trim().split(/\s+/)[0] ?? "", 10);
       if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) {
         throw new Error(`another Atrium instance (pid ${pid}) is using data dir ${dataDir}; stop it first (lock: ${file})`);
       }
-      try { fs.unlinkSync(file); } catch { /* raced: retry */ }
+      breakStale(file, breaking, seen);
     }
+    throw new Error(`could not acquire lock ${file}`);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
   }
-  throw new Error(`could not acquire lock ${file}`);
+}
+
+/** Remove `file` iff it still contains `stale`, holding the breaking mutex; waits briefly if another starter holds it. */
+export function breakStale(file: string, breaking: string, stale: string): void {
+  try {
+    fs.writeFileSync(breaking, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    try {
+      if (Date.now() - fs.statSync(breaking).mtimeMs > BREAK_STALE_MS) fs.unlinkSync(breaking); // crashed breaker
+    } catch { /* gone meanwhile */ }
+    sleepSync(10);
+    return; // caller retries from the top
+  }
+  try {
+    if (readOrNull(file) === stale) fs.unlinkSync(file);
+  } finally {
+    try { fs.unlinkSync(breaking); } catch { /* ignore */ }
+  }
 }
 
 export interface Started {
