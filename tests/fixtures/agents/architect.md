@@ -6,6 +6,9 @@ tools:
   - Grep
   - Edit
   - Write
+  - MultiEdit
+  - NotebookEdit(*.ipynb)
+  - " edit "
   - Bash(project:test)
 ---
 You are the architect. Produce a technical design.

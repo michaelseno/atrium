@@ -1,10 +1,7 @@
 import { z } from 'zod';
-import type { AgentResult, Role } from '../domain/types.js';
+import { ROLES, type AgentResult, type Role } from '../domain/types.js';
 
-const role = z.enum([
-  'coordinator', 'po', 'architect', 'uiux', 'dev-backend', 'dev-frontend',
-  'design-reviewer', 'security-reviewer', 'qa', 'quality-reviewer', 'release-manager',
-]);
+const role = z.enum(ROLES as unknown as [Role, ...Role[]]);
 
 const finding = z.object({
   severity: z.enum(['blocker', 'major', 'minor']),
@@ -24,6 +21,10 @@ export const agentResultSchema = z.object({
   }).optional(),
   confidence: z.enum(['low', 'medium', 'high']),
   data: z.unknown().optional(),
+}).superRefine((v, ctx) => {
+  if (v.status === 'question' && !v.question) {
+    ctx.addIssue({ code: 'custom', path: ['question'], message: 'required when status is question' });
+  }
 });
 
 const subtaskSpec = z.object({
@@ -53,7 +54,7 @@ const dataSchemas: Partial<Record<Role, z.ZodType>> = {
   'release-manager': z.object({ prTitle: z.string(), prBody: z.string() }),
 };
 
-const BLOCK = /```atrium-result[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```/g;
+const BLOCK = /(?:^|\n)```atrium-result[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```/g;
 
 export function parseResult(text: string, forRole: Role): AgentResult | { error: string } {
   const matches = [...text.matchAll(BLOCK)];

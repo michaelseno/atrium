@@ -61,10 +61,13 @@ const ALWAYS_DISALLOWED = [
   'Bash(git push:*)', 'Bash(git commit:*)', 'Bash(git reset:*)', 'Bash(git checkout:*)', 'Bash(gh:*)', 'WebFetch',
 ];
 
+const WRITE_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit']);
+const baseName = (t: string) => t.split('(')[0]!.trim().toLowerCase();
+
 export function resolveTools(def: AgentDef, s: ProjectSettings): { allowed: string[]; disallowed: string[] } {
   const allowed: string[] = [];
   for (const t of def.tools) {
-    if (def.access === 'read_only' && (t === 'Edit' || t === 'Write' || /^(Edit|Write)\(/.test(t))) continue;
+    if (def.access === 'read_only' && WRITE_TOOLS.has(baseName(t))) continue;
     const key = PLACEHOLDERS[t];
     if (key) {
       const cmd = s.commands[key];
@@ -76,6 +79,7 @@ export function resolveTools(def: AgentDef, s: ProjectSettings): { allowed: stri
   }
   const disallowed: string[] = [];
   for (const g of s.deniedPaths) disallowed.push(`Read(${g})`, `Edit(${g})`, `Write(${g})`);
+  if (def.access === 'read_only') disallowed.push('Edit', 'Write', 'MultiEdit', 'NotebookEdit');
   disallowed.push(...ALWAYS_DISALLOWED);
   return { allowed: [...new Set(allowed)], disallowed };
 }

@@ -52,6 +52,12 @@ describe('resolveTools', () => {
     expect(allowed).not.toContain('Write');
     expect(allowed).toContain('Read');
   });
+  it('read_only drops MultiEdit/NotebookEdit/variants and disallows them', () => {
+    const def = loadAgents(FIX).get('architect')!;
+    const { allowed, disallowed } = resolveTools(def, rcp);
+    expect(allowed).toEqual(['Read', 'Grep', 'Bash(uv run pytest -q:*)']);
+    for (const t of ['Edit', 'Write', 'MultiEdit', 'NotebookEdit']) expect(disallowed).toContain(t);
+  });
   it('omits placeholders for unset commands', () => {
     const def = loadAgents(FIX).get('dev-backend')!;
     const { allowed } = resolveTools(def, { ...rcp, commands: { test: 't' } });

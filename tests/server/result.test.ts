@@ -42,4 +42,22 @@ describe('parseResult', () => {
     expect('error' in parseResult(block({ ...base, data: { prTitle: 't' } }), 'release-manager')).toBe(true);
     expect('error' in parseResult(block({ ...base, data: { prTitle: 't', prBody: 'b' } }), 'release-manager')).toBe(false);
   });
+  it('inline ``` inside the summary string is fine', () => {
+    const r = parseResult(block({ ...base, summary: 'use ```code``` here' }), 'qa');
+    expect((r as any).summary).toBe('use ```code``` here');
+  });
+  it('a normal code block after the result block does not break parsing', () => {
+    const text = `${block({ ...base, summary: 'real' })}\n\n\`\`\`js\nconsole.log(1)\n\`\`\`\n`;
+    expect((parseResult(text, 'qa') as any).summary).toBe('real');
+  });
+  it('quoted earlier atrium-result block: last valid one wins', () => {
+    const quoted = '> quoting:\n' + block({ ...base, summary: 'quoted' }).replace(/^/gm, '> ');
+    const text = `${quoted}\n\n${block({ ...base, summary: 'final' })}`;
+    expect((parseResult(text, 'qa') as any).summary).toBe('final');
+  });
+  it('question status requires question', () => {
+    expect('error' in parseResult(block({ ...base, status: 'question' }), 'qa')).toBe(true);
+    const q = { to: 'owner', text: 'why?' };
+    expect('error' in parseResult(block({ ...base, status: 'question', question: q }), 'qa')).toBe(false);
+  });
 });
