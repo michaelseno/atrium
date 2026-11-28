@@ -178,3 +178,110 @@ describe("writeSpec", () => {
     await expect(writeSpec(wt.path, "../../x", "m")).rejects.toThrow();
   });
 });
+
+describe("fix round 1", () => {
+  it("re-runs setup on retry after a failed setup", async () => {
+    const { project } = mkProject();
+    const flag = path.join(tmp, `flag${n}`);
+    const p = { ...project, settings: { ...settings, commands: { test: "true", setup: `test -f ${flag} && echo ran > setup.marker` } } } as Project;
+    const dataDir = path.join(tmp, "data" + n);
+    await expect(createTaskWorktree(p, task, dataDir)).rejects.toThrow(/setup command failed/);
+    fs.writeFileSync(flag, "");
+    const wt = await createTaskWorktree(p, task, dataDir);
+    expect(fs.readFileSync(path.join(wt.path, "setup.marker"), "utf8")).toBe("ran\n");
+    expect(g(wt.path, "status", "--porcelain")).not.toContain("atrium-setup-done"); // marker lives in git dir
+  });
+
+  it("recreates a worktree whose directory was deleted, on the same branch", async () => {
+    const { project } = mkProject();
+    const dataDir = path.join(tmp, "data" + n);
+    const a = await createTaskWorktree(project, task, dataDir);
+    fs.rmSync(a.path, { recursive: true, force: true });
+    const b = await createTaskWorktree(project, task, dataDir);
+    expect(b).toEqual(a);
+    expect(g(b.path, "rev-parse", "--abbrev-ref", "HEAD").trim()).toBe(a.branch);
+  });
+
+  it("does not hang when a background process holds stdout", async () => {
+    const wt = await wtFor();
+    const t0 = Date.now();
+    const ok = await runVerification(wt.path, { ...settings, commands: { test: "sleep 30 & echo started" } }, { timeoutMs: 10000 });
+    expect(ok.passed).toBe(true);
+    expect(ok.output).toContain("started");
+    expect(Date.now() - t0).toBeLessThan(8000);
+    const t1 = Date.now();
+    const to = await runVerification(wt.path, { ...settings, commands: { test: "sleep 30 & sleep 30" } }, { timeoutMs: 300 });
+    expect(to.passed).toBe(false);
+    expect(to.output).toMatch(/timed out/i);
+    expect(Date.now() - t1).toBeLessThan(3000);
+  });
+
+  it("blocks staged rename from a denied path", async () => {
+    const wt = await wtFor();
+    fs.writeFileSync(path.join(wt.path, ".env"), "SECRET=1\n");
+    g(wt.path, ...ID, "add", "-f", ".env"); g(wt.path, ...ID, "commit", "-q", "-m", "env");
+    g(wt.path, "mv", ".env", "notes.txt");
+    const r = await guardedCommit(wt.path, settings, "x");
+    expect(r.committed).toBe(false);
+    expect(r.blocked).toEqual([".env", "notes.txt"]);
+    expect(fs.existsSync(path.join(wt.path, "notes.txt"))).toBe(false);
+    expect(fs.readFileSync(path.join(wt.path, ".env"), "utf8")).toBe("SECRET=1\n");
+    expect(g(wt.path, "status", "--porcelain")).toBe("");
+  });
+
+  it("blocks unstaged move of a tracked secret to an allowed name", async () => {
+    const wt = await wtFor();
+    fs.writeFileSync(path.join(wt.path, ".env"), "SECRET=2\n");
+    g(wt.path, ...ID, "add", "-f", ".env"); g(wt.path, ...ID, "commit", "-q", "-m", "env");
+    fs.renameSync(path.join(wt.path, ".env"), path.join(wt.path, "notes.txt"));
+    const r = await guardedCommit(wt.path, settings, "x");
+    expect(r.committed).toBe(false);
+    expect(r.blocked).toContain("notes.txt");
+    expect(fs.existsSync(path.join(wt.path, "notes.txt"))).toBe(false);
+    expect(g(wt.path, "status", "--porcelain")).toBe("");
+  });
+
+  it("blocks staged rename into a denied path and restores the source", async () => {
+    const wt = await wtFor();
+    g(wt.path, "mv", "README.md", ".env");
+    const r = await guardedCommit(wt.path, settings, "x");
+    expect(r.committed).toBe(false);
+    expect(r.blocked).toEqual([".env", "README.md"]);
+    expect(fs.readFileSync(path.join(wt.path, "README.md"), "utf8")).toBe("hi\n");
+    expect(fs.existsSync(path.join(wt.path, ".env"))).toBe(false);
+    expect(g(wt.path, "status", "--porcelain")).toBe("");
+  });
+
+  it("matches denied paths case-insensitively", async () => {
+    const wt = await wtFor();
+    fs.writeFileSync(path.join(wt.path, ".ENV"), "S=1\n");
+    const r = await guardedCommit(wt.path, settings, "x");
+    expect(r).toEqual({ committed: false, blocked: [".ENV"] });
+  });
+
+  it("never deletes a path that exists in HEAD when restore fails", async () => {
+    const wt = await wtFor();
+    fs.mkdirSync(path.join(wt.path, "secrets"));
+    fs.writeFileSync(path.join(wt.path, "secrets/k"), "orig\n");
+    g(wt.path, ...ID, "add", "-A"); g(wt.path, ...ID, "commit", "-q", "-m", "s");
+    fs.writeFileSync(path.join(wt.path, "secrets/k"), "tampered\n");
+    const lock = path.join(g(wt.path, "rev-parse", "--absolute-git-dir").trim(), "index.lock");
+    fs.writeFileSync(lock, "");
+    await expect(guardedCommit(wt.path, settings, "x")).rejects.toThrow(/could not restore/);
+    fs.rmSync(lock);
+    expect(fs.existsSync(path.join(wt.path, "secrets/k"))).toBe(true);
+  });
+
+  it("falls back to Atrium identity when only user.name is missing", async () => {
+    const wt = await wtFor();
+    g(wt.path, "config", "--local", "--unset", "user.name");
+    const prev = { ...process.env };
+    process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+    process.env.GIT_CONFIG_SYSTEM = "/dev/null";
+    try {
+      fs.writeFileSync(path.join(wt.path, "a.txt"), "a\n");
+      expect(await guardedCommit(wt.path, settings, "id")).toEqual({ committed: true, blocked: [] });
+      expect(g(wt.path, "log", "-1", "--format=%an <%ae>").trim()).toBe("Atrium <t@t>");
+    } finally { process.env = prev; }
+  });
+});
