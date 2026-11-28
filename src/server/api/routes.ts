@@ -16,7 +16,7 @@ import type { EventBus } from "../events/bus";
 import type { DispatchResult, Engine } from "../engine/scheduler";
 import type { TaskStage } from "../domain/types";
 import { REPO_ROOT } from "../config";
-import { dto } from "./dto";
+import { dto, safeParse } from "./dto";
 import { injectTokenMeta, makeGuard } from "./guard";
 import { HEARTBEAT_MS, registerStream } from "./sse";
 
@@ -47,6 +47,8 @@ export interface ServerOptions {
   /** Extra allowed Origins (Vite dev server), already validated as loopback. */
   devOrigins?: string[];
   heartbeatMs?: number;
+  /** False until engine.recover() + start() finished: engine-backed routes answer 503 meanwhile (default: ready). */
+  isReady?: () => boolean;
   logger?: FastifyServerOptions["logger"];
 }
 
@@ -96,10 +98,18 @@ export function buildServer(o: ServerOptions): FastifyInstance {
 
   const port = () => o.port !== 0 ? o.port : ((app.server.address() as AddressInfo | null)?.port ?? 0);
   app.addHook("onRequest", makeGuard({ port, token: o.token, devOrigins: (o.devOrigins ?? []).map((s) => s.toLowerCase()) }));
+  // Mutations and live engine reads need a started engine (startup binds the port first).
+  app.addHook("onRequest", async (req, reply) => {
+    if (o.isReady?.() === false && (req.method !== "GET" && req.method !== "HEAD" || req.url.split("?")[0] === "/api/agents/activity")) {
+      await reply.code(503).header("retry-after", "1").send({ error: "engine is starting" });
+      return reply;
+    }
+  });
   app.addHook("onSend", async (_req, reply) => { reply.header("x-content-type-options", "nosniff"); });
 
   // JSON bodies; an empty body counts as {} so bodyless POSTs may still send content-type JSON.
   app.removeContentTypeParser("application/json");
+  app.removeContentTypeParser("text/plain"); // only JSON bodies are accepted (anything else → 415)
   app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body, done) => {
     const s = String(body);
     if (s.trim() === "") { done(null, {}); return; }
@@ -135,8 +145,9 @@ export function buildServer(o: ServerOptions): FastifyInstance {
   app.get("/api/tasks/:id", async (req) => {
     const t = requireTask(parse(IdParams, req.params, "path").id);
     const latest = repo.listSnapshots(t.id).at(-1);
-    const snap = latest ? (JSON.parse(latest.json) as { warnings?: unknown }) : {};
-    const warnings = Array.isArray(snap.warnings) ? snap.warnings.filter((w): w is string => typeof w === "string") : [];
+    const snap = (latest ? safeParse(latest.json) : null) as { warnings?: unknown } | null;
+    const w = snap?.warnings;
+    const warnings = Array.isArray(w) ? w.filter((x): x is string => typeof x === "string") : [];
     return {
       task: dto(t),
       subtasks: repo.listSubtasks(t.id).map(dto),

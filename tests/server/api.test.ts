@@ -13,7 +13,8 @@ import type { Runner } from "../../src/server/runners/types";
 import type { GhExec } from "../../src/server/context/snapshot";
 import type { DecisionCard } from "../../src/server/domain/types";
 import { buildServer, listenConfig, LISTEN_HOST } from "../../src/server/api/routes";
-import { injectTokenMeta, resolveControlToken, resolveDevOrigins } from "../../src/server/api/guard";
+import { devModeWarnings, injectTokenMeta, resolveControlToken, resolveDevOrigins } from "../../src/server/api/guard";
+import { MAX_BUFFERED_BYTES, writeFrame } from "../../src/server/api/sse";
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atrium-api-")));
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -40,12 +41,12 @@ afterEach(async () => {
   for (const e of engines.splice(0)) await e.stop();
 });
 
-function setup(o: { port?: number; devOrigins?: string[] } = {}) {
+function setup(o: { port?: number; devOrigins?: string[]; isReady?: () => boolean } = {}) {
   const repo = new Repo(openDb(":memory:"));
   const bus = new EventBus(repo.db);
   const engine = new Engine({ repo, bus, runner: idleRunner, gh: fakeGh, dataDir: path.join(tmp, "data"), pollMs: 50 });
   engines.push(engine);
-  const app = buildServer({ repo, bus, engine, port: o.port ?? PORT, token: TOKEN, webDir, devOrigins: o.devOrigins ?? [], heartbeatMs: 50 });
+  const app = buildServer({ repo, bus, engine, port: o.port ?? PORT, token: TOKEN, webDir, devOrigins: o.devOrigins ?? [], heartbeatMs: 50, ...(o.isReady ? { isReady: o.isReady } : {}) });
   apps.push(app);
   const project = repo.insertProject({
     name: "app", path: path.join(tmp, `proj-${Math.random()}`), githubRepo: null,
@@ -86,7 +87,7 @@ describe("host / origin / token protections", () => {
   it("rejects a bad Host on API, static and SSE requests", async () => {
     const { app } = setup();
     for (const url of ["/api/projects", "/", "/assets/app.js", "/api/stream"]) {
-      for (const host of ["evil.example:4317", "127.0.0.1:9999", "localhost", "attacker.localhost:4317"]) {
+      for (const host of ["evil.example:4317", "127.0.0.1:9999", "localhost", "attacker.localhost:4317", `127.0.0.1:${PORT}.evil.com`, "127.0.0.1", `127.0.0.1:${PORT}@evil.com`]) {
         const r = await app.inject({ method: "GET", url, headers: { host } });
         expect(r.statusCode, `${url} ${host}`).toBe(421);
       }
@@ -206,15 +207,29 @@ describe("token / origin helpers", () => {
     const b = resolveControlToken({});
     expect(a).toMatch(/^[0-9a-f]{64}$/);
     expect(a).not.toBe(b);
-    expect(resolveControlToken({ ATRIUM_DEV_TOKEN: TOKEN })).toBe(TOKEN);
-    expect(() => resolveControlToken({ ATRIUM_DEV_TOKEN: "short" })).toThrow();
+    expect(resolveControlToken({ ATRIUM_DEV: "1", ATRIUM_DEV_TOKEN: TOKEN })).toBe(TOKEN);
+    expect(() => resolveControlToken({ ATRIUM_DEV: "1", ATRIUM_DEV_TOKEN: "short" })).toThrow();
+    // without ATRIUM_DEV=1 the pinned token is ignored
+    expect(resolveControlToken({ ATRIUM_DEV_TOKEN: TOKEN })).not.toBe(TOKEN);
+    expect(resolveControlToken({ ATRIUM_DEV: "true", ATRIUM_DEV_TOKEN: TOKEN })).not.toBe(TOKEN);
   });
   it("dev origins must be loopback http origins", () => {
-    expect(resolveDevOrigins({})).toEqual([]);
-    expect(resolveDevOrigins({ ATRIUM_DEV_ORIGIN: "http://localhost:5173, http://127.0.0.1:5173" }))
+    const dev = { ATRIUM_DEV: "1" };
+    expect(resolveDevOrigins(dev)).toEqual([]);
+    expect(resolveDevOrigins({ ...dev, ATRIUM_DEV_ORIGIN: "http://localhost:5173, http://127.0.0.1:5173" }))
       .toEqual(["http://localhost:5173", "http://127.0.0.1:5173"]);
-    expect(() => resolveDevOrigins({ ATRIUM_DEV_ORIGIN: "https://evil.example" })).toThrow();
-    expect(() => resolveDevOrigins({ ATRIUM_DEV_ORIGIN: "http://localhost:5173/path" })).toThrow();
+    expect(() => resolveDevOrigins({ ...dev, ATRIUM_DEV_ORIGIN: "https://evil.example" })).toThrow();
+    expect(() => resolveDevOrigins({ ...dev, ATRIUM_DEV_ORIGIN: "http://localhost:5173/path" })).toThrow();
+    expect(resolveDevOrigins({ ATRIUM_DEV_ORIGIN: "http://localhost:5173" })).toEqual([]); // needs ATRIUM_DEV=1
+  });
+  it("warns prominently about active dev overrides, and about ignored ones", () => {
+    expect(devModeWarnings({})).toEqual([]);
+    expect(devModeWarnings({ ATRIUM_DEV_TOKEN: TOKEN }).join("\n")).toMatch(/ignoring ATRIUM_DEV_TOKEN.*ATRIUM_DEV=1/);
+    const w = devModeWarnings({ ATRIUM_DEV: "1", ATRIUM_DEV_TOKEN: TOKEN, ATRIUM_DEV_ORIGIN: "http://localhost:5173" }).join("\n");
+    expect(w).toMatch(/DEV MODE/);
+    expect(w).toContain("http://localhost:5173");
+    expect(w).toMatch(/PINNED/);
+    expect(w).not.toContain(TOKEN);
   });
 });
 
@@ -424,6 +439,39 @@ describe("routes", () => {
     expect(a.guardrails).toHaveProperty("maxRunsPerWindow");
   });
 
+  it("non-JSON bodies are refused (415) even with a valid token", async () => {
+    const s = setup();
+    const t = mkTask(s, "refining");
+    const r = await s.app.inject({ method: "POST", url: `/api/tasks/${t.id}/messages`, headers: { ...MUT, "content-type": "text/plain" }, payload: "hello" });
+    expect(r.statusCode).toBe(415);
+    expect(s.repo.listMessages(t.id)).toHaveLength(0);
+  });
+
+  it("malformed snapshot JSON yields no warnings instead of a 500", async () => {
+    const s = setup();
+    const t = mkTask(s, "refining");
+    const snap = s.repo.insertSnapshot({ taskId: t.id, phase: "refine", json: {} });
+    s.repo.db.prepare("UPDATE snapshots SET json = '{broken' WHERE id = ?").run(snap.id);
+    const r = await s.app.inject({ method: "GET", url: `/api/tasks/${t.id}`, headers: HOST });
+    expect(r.statusCode).toBe(200);
+    expect(r.json().warnings).toEqual([]);
+  });
+
+  it("engine-backed routes answer 503 until the engine is ready", async () => {
+    let ready = false;
+    const s = setup({ isReady: () => ready });
+    const t = mkTask(s, "refining");
+    const post = () => s.app.inject({ method: "POST", url: `/api/tasks/${t.id}/lock`, headers: MUT });
+    expect((await post()).statusCode).toBe(503);
+    expect((await s.app.inject({ method: "GET", url: "/api/agents/activity", headers: HOST })).statusCode).toBe(503);
+    expect((await s.app.inject({ method: "GET", url: "/api/projects", headers: HOST })).statusCode).toBe(200);
+    // the guard still runs first
+    expect((await s.app.inject({ method: "POST", url: `/api/tasks/${t.id}/lock`, headers: { host: "evil.example" } })).statusCode).toBe(421);
+    expect(s.repo.getTask(t.id)!.stage).toBe("refining");
+    ready = true;
+    expect((await post()).statusCode).toBe(200);
+  });
+
   it("unknown API route → 404 JSON", async () => {
     const { app } = setup();
     const r = await app.inject({ method: "GET", url: "/api/nope", headers: HOST });
@@ -452,6 +500,22 @@ async function until(fn: () => boolean, ms = 3000) {
 }
 
 describe("SSE /api/stream", () => {
+  it("drops a client that stops reading (backpressure)", () => {
+    const mk = (ok: boolean, buffered: number) => {
+      const r = { destroyed: false, writableLength: buffered, write: () => ok, destroy() { r.destroyed = true; return r as never; } };
+      return r;
+    };
+    const slow = mk(false, MAX_BUFFERED_BYTES + 1);
+    writeFrame(slow as never, "x");
+    expect(slow.destroyed).toBe(true);
+    const briefly = mk(false, 10);
+    writeFrame(briefly as never, "x");
+    expect(briefly.destroyed).toBe(false);
+    const fine = mk(true, MAX_BUFFERED_BYTES + 1);
+    writeFrame(fine as never, "x");
+    expect(fine.destroyed).toBe(false);
+  });
+
   it("stream emits appended event", async () => {
     const s = setup({ port: 0 });
     let subs = 0;

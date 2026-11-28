@@ -11,6 +11,13 @@ import type { EventRow } from "../domain/types";
 import { dto } from "./dto";
 
 export const HEARTBEAT_MS = 15_000;
+/** A client that lets more than this pile up unread is dropped (it reconnects and refetches). */
+export const MAX_BUFFERED_BYTES = 1024 * 1024;
+
+/** Write one SSE frame; destroy the stream if the client is not reading (backpressure). */
+export function writeFrame(res: Pick<ServerResponse, "write" | "writableLength" | "destroy">, frame: string): void {
+  if (!res.write(frame) && res.writableLength > MAX_BUFFERED_BYTES) res.destroy();
+}
 
 export function registerStream(app: FastifyInstance, bus: EventBus, heartbeatMs = HEARTBEAT_MS): void {
   const clients = new Set<ServerResponse>();
@@ -29,9 +36,9 @@ export function registerStream(app: FastifyInstance, bus: EventBus, heartbeatMs 
     clients.add(res);
 
     const unsubscribe = bus.subscribe((e: EventRow) => {
-      res.write(`id: ${e.id}\ndata: ${JSON.stringify(dto(e))}\n\n`);
+      writeFrame(res, `id: ${e.id}\ndata: ${JSON.stringify(dto(e))}\n\n`);
     });
-    const heartbeat = setInterval(() => res.write(": ping\n\n"), heartbeatMs);
+    const heartbeat = setInterval(() => writeFrame(res, ": ping\n\n"), heartbeatMs);
     heartbeat.unref();
 
     let closed = false;
