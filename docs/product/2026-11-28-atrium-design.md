@@ -1,7 +1,7 @@
 # Atrium — Design (Phase 1: SDLC)
 
 Date: 2026-11-28
-Status: Draft for owner approval
+Status: Approved by owner 2026-11-28 (open to later revision)
 Name: Atrium (repo: github.com/michaelseno/atrium, local: ~/Documents/Claude/atrium)
 
 Items marked **[call]** were proposed by Claude, not decided by the owner. Review those first.
