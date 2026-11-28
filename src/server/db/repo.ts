@@ -1,0 +1,179 @@
+import { ulid } from "ulid";
+import type { Db } from "./connection";
+import type {
+  DecisionCard, DecisionRow, JobMode, JobRow, JobStatus, MessageRow, ProjectRow, ProjectSettings,
+  Role, RunnerStateRow, RunRow, SnapshotRow, SubtaskRow, SubtaskSpec, SubtaskStage, TaskRow, TaskStage,
+} from "../domain/types";
+
+const now = () => new Date().toISOString();
+const json = (v: unknown) => JSON.stringify(v);
+
+/** Build a parameterised UPDATE from a patch; keys map camelCase -> column via `cols` (whitelist). */
+function patchSql(table: string, cols: Record<string, string>, patch: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  const sets: string[] = [];
+  const vals: unknown[] = [];
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    const col = cols[k];
+    if (!col) throw new Error(`unknown ${table} field: ${k}`);
+    sets.push(`${col} = ?`);
+    vals.push(v);
+  }
+  for (const [col, v] of Object.entries(extra)) { sets.push(`${col} = ?`); vals.push(v); }
+  return { sql: `UPDATE ${table} SET ${sets.join(", ")} WHERE id = ?`, vals, empty: sets.length === 0 };
+}
+
+export class Repo {
+  constructor(readonly db: Db) {}
+
+  private update(table: string, id: string, cols: Record<string, string>, patch: Record<string, unknown>, extra?: Record<string, unknown>) {
+    const p = patchSql(table, cols, patch, extra);
+    if (p.empty) return;
+    const r = this.db.prepare(p.sql).run(...p.vals, id);
+    if (r.changes === 0) throw new Error(`${table} not found: ${id}`);
+  }
+
+  // projects
+  insertProject(i: { name: string; path: string; githubRepo: string | null; settings: ProjectSettings }): ProjectRow {
+    const id = ulid();
+    this.db.prepare("INSERT INTO projects(id,name,path,github_repo,settings_json,created_at) VALUES (?,?,?,?,?,?)")
+      .run(id, i.name, i.path, i.githubRepo, json(i.settings), now());
+    return this.getProject(id)!;
+  }
+  getProject(id: string): ProjectRow | undefined {
+    return this.db.prepare("SELECT * FROM projects WHERE id = ?").get(id) as ProjectRow | undefined;
+  }
+  listProjects(): ProjectRow[] {
+    return this.db.prepare("SELECT * FROM projects ORDER BY id").all() as ProjectRow[];
+  }
+
+  // tasks
+  insertTask(i: { projectId: string; title: string; idea: string; pipelineId: string; pipelineVersion: number }): TaskRow {
+    const id = ulid(); const t = now();
+    this.db.prepare("INSERT INTO tasks(id,project_id,title,idea,pipeline_id,pipeline_version,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run(id, i.projectId, i.title, i.idea, i.pipelineId, i.pipelineVersion, t, t);
+    return this.getTask(id)!;
+  }
+  getTask(id: string): TaskRow | undefined {
+    return this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined;
+  }
+  listTasks(f: { projectId?: string; stage?: TaskStage } = {}): TaskRow[] {
+    return this.db.prepare("SELECT * FROM tasks WHERE (@a IS NULL OR project_id = @a) AND (@b IS NULL OR stage = @b) ORDER BY id")
+      .all({ a: f.projectId ?? null, b: f.stage ?? null }) as TaskRow[];
+  }
+  updateTask(id: string, p: { title?: string; stage?: TaskStage; branch?: string | null; worktreePath?: string | null; specMd?: string | null }): void {
+    this.update("tasks", id, { title: "title", stage: "stage", branch: "branch", worktreePath: "worktree_path", specMd: "spec_md" }, p, { updated_at: now() });
+  }
+
+  // subtasks
+  insertSubtask(i: { taskId: string; spec: SubtaskSpec }): SubtaskRow {
+    const id = ulid(); const s = i.spec;
+    this.db.prepare("INSERT INTO subtasks(id,task_id,key,title,spec_json,area,tags_json,depends_on_json) VALUES (?,?,?,?,?,?,?,?)")
+      .run(id, i.taskId, s.key, s.title, json(s), s.area, json(s.tags), json(s.dependsOn));
+    return this.getSubtask(id)!;
+  }
+  getSubtask(id: string): SubtaskRow | undefined {
+    return this.db.prepare("SELECT * FROM subtasks WHERE id = ?").get(id) as SubtaskRow | undefined;
+  }
+  listSubtasks(taskId: string): SubtaskRow[] {
+    return this.db.prepare("SELECT * FROM subtasks WHERE task_id = ? ORDER BY id").all(taskId) as SubtaskRow[];
+  }
+  updateSubtask(id: string, p: { stage?: SubtaskStage; stepIndex?: number; loopCount?: number }): void {
+    this.update("subtasks", id, { stage: "stage", stepIndex: "step_index", loopCount: "loop_count" }, p);
+  }
+
+  // jobs
+  insertJob(i: { taskId?: string | null; subtaskId?: string | null; role: Role; mode: JobMode; input: Record<string, unknown>; runner: string; notBefore?: string | null }): JobRow {
+    const id = ulid();
+    this.db.prepare("INSERT INTO jobs(id,task_id,subtask_id,role,mode,input_json,runner,not_before,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(id, i.taskId ?? null, i.subtaskId ?? null, i.role, i.mode, json(i.input), i.runner, i.notBefore ?? null, now());
+    return this.getJob(id)!;
+  }
+  getJob(id: string): JobRow | undefined {
+    return this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(id) as JobRow | undefined;
+  }
+  listJobs(f: { status?: JobStatus; taskId?: string } = {}): JobRow[] {
+    return this.db.prepare("SELECT * FROM jobs WHERE (@a IS NULL OR status = @a) AND (@b IS NULL OR task_id = @b) ORDER BY id")
+      .all({ a: f.status ?? null, b: f.taskId ?? null }) as JobRow[];
+  }
+  updateJob(id: string, p: { status?: JobStatus; attempts?: number; notBefore?: string | null; waitReason?: string | null; runner?: string }): void {
+    this.update("jobs", id, { status: "status", attempts: "attempts", notBefore: "not_before", waitReason: "wait_reason", runner: "runner" }, p);
+  }
+
+  // runs
+  insertRun(i: { jobId: string; runner: string; promptVersion?: string | null }): RunRow {
+    const id = ulid();
+    this.db.prepare("INSERT INTO runs(id,job_id,runner,prompt_version,started_at) VALUES (?,?,?,?,?)")
+      .run(id, i.jobId, i.runner, i.promptVersion ?? null, now());
+    return this.getRun(id)!;
+  }
+  getRun(id: string): RunRow | undefined {
+    return this.db.prepare("SELECT * FROM runs WHERE id = ?").get(id) as RunRow | undefined;
+  }
+  listRunsSince(startedAt: string): RunRow[] {
+    return this.db.prepare("SELECT * FROM runs WHERE started_at >= ? ORDER BY started_at").all(startedAt) as RunRow[];
+  }
+  updateRun(id: string, p: { status?: string; endedAt?: string | null; exitCode?: number | null; rawOutput?: string | null; result?: unknown; usage?: unknown }): void {
+    this.update("runs", id, { status: "status", endedAt: "ended_at", exitCode: "exit_code", rawOutput: "raw_output", result: "result_json", usage: "usage_json" },
+      { ...p, result: p.result === undefined ? undefined : json(p.result), usage: p.usage === undefined ? undefined : json(p.usage) });
+  }
+
+  // messages
+  insertMessage(i: { taskId: string; subtaskId?: string | null; kind: string; fromRole?: string | null; toRole?: string | null; body: string }): MessageRow {
+    const id = ulid();
+    this.db.prepare("INSERT INTO messages(id,task_id,subtask_id,kind,from_role,to_role,body,created_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run(id, i.taskId, i.subtaskId ?? null, i.kind, i.fromRole ?? null, i.toRole ?? null, i.body, now());
+    return this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as MessageRow;
+  }
+  listMessages(taskId: string): MessageRow[] {
+    return this.db.prepare("SELECT * FROM messages WHERE task_id = ? ORDER BY id").all(taskId) as MessageRow[];
+  }
+
+  // decisions
+  insertDecision(i: { taskId: string; subtaskId?: string | null; kind: string; card: DecisionCard }): DecisionRow {
+    const id = ulid();
+    this.db.prepare("INSERT INTO decisions(id,task_id,subtask_id,kind,card_json,created_at) VALUES (?,?,?,?,?,?)")
+      .run(id, i.taskId, i.subtaskId ?? null, i.kind, json(i.card), now());
+    return this.getDecision(id)!;
+  }
+  getDecision(id: string): DecisionRow | undefined {
+    return this.db.prepare("SELECT * FROM decisions WHERE id = ?").get(id) as DecisionRow | undefined;
+  }
+  listDecisions(f: { status?: string; taskId?: string } = {}): DecisionRow[] {
+    return this.db.prepare("SELECT * FROM decisions WHERE (@a IS NULL OR status = @a) AND (@b IS NULL OR task_id = @b) ORDER BY id")
+      .all({ a: f.status ?? null, b: f.taskId ?? null }) as DecisionRow[];
+  }
+  updateDecision(id: string, p: { status?: string; answer?: unknown; answeredAt?: string | null }): void {
+    this.update("decisions", id, { status: "status", answer: "answer_json", answeredAt: "answered_at" },
+      { ...p, answer: p.answer === undefined ? undefined : json(p.answer) });
+  }
+
+  // snapshots
+  insertSnapshot(i: { taskId: string; phase: string; json: unknown }): SnapshotRow {
+    const id = ulid();
+    this.db.prepare("INSERT INTO snapshots(id,task_id,phase,json,created_at) VALUES (?,?,?,?,?)")
+      .run(id, i.taskId, i.phase, json(i.json), now());
+    return this.db.prepare("SELECT * FROM snapshots WHERE id = ?").get(id) as SnapshotRow;
+  }
+  listSnapshots(taskId: string): SnapshotRow[] {
+    return this.db.prepare("SELECT * FROM snapshots WHERE task_id = ? ORDER BY id").all(taskId) as SnapshotRow[];
+  }
+
+  // runner_state
+  getRunnerState(runner: string): RunnerStateRow | undefined {
+    return this.db.prepare("SELECT * FROM runner_state WHERE runner = ?").get(runner) as RunnerStateRow | undefined;
+  }
+  setRunnerState(runner: string, s: { pausedUntil: string | null; backoffLevel: number }): void {
+    this.db.prepare("INSERT INTO runner_state(runner,paused_until,backoff_level) VALUES (?,?,?) ON CONFLICT(runner) DO UPDATE SET paused_until=excluded.paused_until, backoff_level=excluded.backoff_level")
+      .run(runner, s.pausedUntil, s.backoffLevel);
+  }
+
+  // settings
+  getSetting<T = unknown>(key: string): T | undefined {
+    const r = this.db.prepare("SELECT value_json FROM settings WHERE key = ?").get(key) as { value_json: string } | undefined;
+    return r ? (JSON.parse(r.value_json) as T) : undefined;
+  }
+  setSetting(key: string, value: unknown): void {
+    this.db.prepare("INSERT INTO settings(key,value_json) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json").run(key, json(value));
+  }
+}

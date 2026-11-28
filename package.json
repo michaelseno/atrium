@@ -14,9 +14,14 @@
     "atrium": "tsx src/server/cli.ts"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^4.1.12"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "ulid": "^3.0.2"
   }
 }
