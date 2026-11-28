@@ -16,9 +16,14 @@ export interface ClaudeCliOptions {
   killGraceMs?: number;
   /** Extra env var names always allowed through (owner config, tests); see runners/env.ts. */
   passEnv?: string[];
+  /** Combined stdout+stderr cap; beyond it the run's process group is killed (default 10 MB, S7). */
+  maxOutputBytes?: number;
 }
 
 const KILL_GRACE_MS = 5000;
+const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
+/** How much of an oversized output is kept as the run's raw output. */
+const RAW_KEEP = 64 * 1024;
 
 /**
  * Setting sources loaded by agent runs: none (ADR-001, re-spiked 2026-11-28). Excludes user, project and
@@ -95,7 +100,8 @@ export class ClaudeCliRunner implements Runner {
         settled = true;
         clearTimeout(timer);
         req.signal?.removeEventListener("abort", onAbort);
-        if (killTimer) clearTimeout(killTimer);
+        // S8: a pending group SIGKILL (after timeout/abort) is NOT cancelled when the direct child exits
+        // early: descendants that ignored SIGTERM must still die.
         try { unlinkSync(promptFile); } catch { /* already gone */ }
         resolve(o);
       };
@@ -110,6 +116,7 @@ export class ClaudeCliRunner implements Runner {
 
       let aborted = false;
       const stop = (why: "timeout" | "aborted") => {
+        if (timedOut || aborted || killTimer) return; // already stopping
         if (why === "timeout") timedOut = true; else aborted = true;
         killGroup("SIGTERM");
         killTimer = setTimeout(() => {
@@ -126,8 +133,23 @@ export class ClaudeCliRunner implements Runner {
 
       child.stdout.setEncoding("utf8");
       child.stderr.setEncoding("utf8");
-      child.stdout.on("data", (c: string) => (stdout += c));
-      child.stderr.on("data", (c: string) => (stderr += c));
+      // S7: cap the combined output; a flood kills the whole group at once (no grace needed).
+      const maxOut = this.opts.maxOutputBytes ?? MAX_OUTPUT_BYTES;
+      let outBytes = 0;
+      const take = (which: "out" | "err") => (c: string) => {
+        if (settled) return;
+        outBytes += Buffer.byteLength(c);
+        if (outBytes > maxOut) {
+          killGroup("SIGKILL");
+          child.stdout.destroy();
+          child.stderr.destroy();
+          const raw = (stdout + (stderr ? `\n${stderr}` : "")).slice(0, RAW_KEEP);
+          return finish({ kind: "error", message: `output too large (over ${maxOut} bytes); run killed`, raw });
+        }
+        if (which === "out") stdout += c; else stderr += c;
+      };
+      child.stdout.on("data", take("out"));
+      child.stderr.on("data", take("err"));
       child.stdin.on("error", () => {}); // EPIPE if child exits early
       child.on("error", (e) => finish({ kind: "error", message: `spawn failed: ${e.message}`, raw: stderr }));
 

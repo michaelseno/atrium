@@ -85,7 +85,7 @@ describe("snapshot", () => {
     const s = await buildSnapshot(proj(dir), { gh: okGh({}) });
     expect(s.divergence.behindBy).toBe(1);
     expect(s.divergence.aheadBy).toBe(0);
-    expect(s.warnings.some((w) => /behind/i.test(w))).toBe(true);
+    expect(s.warnings).toContain("Base branch main is behind origin/main by 1 commit(s)");
   });
 
   it("flags overlapping open PR and issue", async () => {
@@ -113,7 +113,9 @@ describe("snapshot", () => {
     sh(dir, "branch", "-q", "-D", "main");
     const s = await buildSnapshot(proj(dir), { gh: okGh({}) });
     expect(s.divergence.behindBy).toBe(1);
-    expect(s.warnings.some((w) => /behind/i.test(w))).toBe(true);
+    // S5: the label says what was compared.
+    expect(s.warnings).toContain("HEAD is behind origin/main by 1 commit(s)");
+    expect(s.warnings.some((w) => w.startsWith("Base branch"))).toBe(false);
     expect(s.warnings.some((w) => w.includes("Cannot compare"))).toBe(false);
   });
 

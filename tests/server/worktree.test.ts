@@ -228,6 +228,22 @@ describe("git hooks are disabled for engine git operations (R10)", () => {
     await writeSpec(wt.path, "husky", "# s\n");
     expect(fs.existsSync(marker)).toBe(false);
   });
+
+  it("S9: a configured core.fsmonitor command never runs for engine git", async () => {
+    const { project, owner } = mkProject();
+    const marker = path.join(tmp, `fsmon${n++}`);
+    const script = path.join(tmp, `fsmon${n++}.sh`);
+    fs.writeFileSync(script, `#!/bin/sh\necho ran >> "${marker}"\n`, { mode: 0o755 });
+    g(owner, "config", "core.fsmonitor", script);
+    g(owner, "status", "--porcelain"); // positive control: plain git runs it
+    expect(fs.existsSync(marker)).toBe(true);
+    fs.rmSync(marker);
+    const wt = await createTaskWorktree(project, task, path.join(tmp, "data" + n++));
+    fs.writeFileSync(path.join(wt.path, "c.txt"), "c\n");
+    expect((await guardedCommit(wt.path, settings, "work")).committed).toBe(true);
+    await commitDoc(wt.path, "docs/qa/r.md", "# r", "doc");
+    expect(fs.existsSync(marker)).toBe(false);
+  });
 });
 
 describe("writeSpec", () => {

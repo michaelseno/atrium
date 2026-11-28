@@ -30,6 +30,24 @@ export function deniedGlobs(s: Pick<ProjectSettings, "deniedPaths">): string[] {
   return [...new Set([...ALWAYS_DENIED, ...(s.deniedPaths ?? [])])];
 }
 
+/**
+ * S4: split a `--deny` list on commas at brace depth 0 only, so `src/{a,b}/**,.secrets/**` is two
+ * globs, not three. Entries are trimmed; empty entries dropped.
+ */
+export function splitDenyList(s: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of s) {
+    if (ch === "{") depth++;
+    else if (ch === "}" && depth > 0) depth--;
+    if (ch === "," && depth === 0) { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+
 export function toProject(row: ProjectRow): Project {
   const { settings_json, ...rest } = row;
   return { ...rest, settings: JSON.parse(settings_json) as ProjectSettings };

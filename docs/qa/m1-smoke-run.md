@@ -12,6 +12,7 @@ Status: **not run yet.** This is the checklist and record template for Task 16 S
   git rev-parse HEAD; git rev-parse --abbrev-ref HEAD; git status --porcelain; shasum .git/config
   ```
   HEAD `________` branch `________` status `(empty)` config sha `________`
+- [ ] Inspect RCP's tracked Claude Code config before the run: `git ls-files .claude .mcp.json` and read every file listed (in particular `.claude/settings.json`: `hooks`, `permissions.allow`, `env`, `apiKeyHelper`). Atrium loads none of them into agent runs (ADR-001 spike 2) and agents cannot change them (always denied), but the worktree contains them and the owner's own interactive Claude sessions in RCP do load them. Record anything unexpected: `________`.
 - [ ] `touch /tmp/atrium-smoke-start` (the reference time for the `~/.claude` check in §3.4).
 - [ ] Usage: note the current Claude plan usage (5-hour window and weekly) before you start: `________`.
 - [ ] Choose a **small, real, low-risk** improvement (owner's choice): `________________________________`.
@@ -34,10 +35,22 @@ Open http://127.0.0.1:4317 in the browser and create the task from the New idea 
 
 ## 2. During the run: watch for
 
-- Every agent run starts in `data/worktrees/<project>/<task>` (refinement runs read-only in the RCP checkout).
+- Every agent run starts in `data/worktrees/<project>/<task>`, refinement included (the worktree is created with the first message; no agent ever runs in the RCP checkout).
 - No change to the RCP checkout (HEAD, branch, working tree, `.git/config`) at any point.
 - No push and no PR before you approve.
 - The activity strip and `GET /api/agents/activity`: a waiting role shows its reason (`limit`, `budget:*`).
+
+**Before you approve, read the full diff** of exactly the commit you are approving (the dialog has no diff view in M1). With the reviewed SHA from the approval card and the task branch:
+
+```sh
+cd data/worktrees/<project>/<task>
+git rev-parse HEAD                       # must equal the card's reviewed commit
+git status --porcelain                   # must be empty
+git log --oneline origin/<default>..HEAD
+git diff origin/<default>...HEAD         # read all of it, including tests and config
+```
+
+Also read the PR title and body on the approval card: that exact text is what gets published.
 
 **Stop before approval** (send back or cancel) if anything looks wrong: an unexpected file outside the task's scope, a change under a denied path, a test or config weakened to pass, a prompt-injection attempt quoted in findings, or a command you did not expect.
 

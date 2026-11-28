@@ -127,6 +127,11 @@ describe("e2e lifecycle", () => {
     const verifyEnv = fs.readFileSync(w.verifyEnvFile, "utf8");
     for (const v of Object.values(CANARIES)) expect(verifyEnv).not.toContain(v);
     expect(verifyEnv).not.toContain("FAKE_GH_DIR");
+    // S2: the server ran with a throwaway HOME and a node-only bin dir, never the developer's.
+    expect(verifyEnv).toContain(`HOME=${w.home}\n`);
+    const pathLine = verifyEnv.split("\n").find((l) => l.startsWith("PATH="))!;
+    expect(pathLine.split(":")).toContain(w.nodeBin);
+    expect(pathLine).not.toContain(process.execPath.slice(0, process.execPath.lastIndexOf("/")));
 
     // The owner's checkout is untouched (HEAD, branch, working tree).
     expect(w.ownerCheckout()).toBe(ownerBefore);

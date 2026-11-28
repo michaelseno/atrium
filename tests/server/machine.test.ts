@@ -425,7 +425,27 @@ describe("building: per-subtask review loop", () => {
         res({ status: "changes_requested", findings })), p);
     expect(t).toEqual({ ...empty, agentQuestionsThisStep: 0,
       subtaskPatches: [{ id: "s1", patch: { stepIndex: 0, loopCount: 1 } }],
-      jobs: [dev("s1", { findings })] });
+      jobs: [dev("s1", { findings, from: "security-reviewer" })] });
+  });
+  it("S1: after rework the raising reviewer gets previousFindings", () => {
+    const t = transition(bs([sub({ spec: sec, loopCount: 1 })]),
+      finished(dev("s1", { findings, from: "security-reviewer" }), res()), p);
+    expect(t.jobs).toEqual([{ role: "security-reviewer", mode: "work", subtaskId: "s1", input: { previousFindings: findings } }]);
+  });
+  it("S1: steps between dev and the raising reviewer carry the findings along (recheck)", () => {
+    const both: SubtaskSpec = { ...sec, key: "both", area: "frontend", tags: ["ui", "security"] };
+    const devF = (input: Record<string, unknown>): JobSpec => ({ role: "dev-frontend", mode: "work", subtaskId: "s1", input });
+    const t1 = transition(bs([sub({ spec: both, loopCount: 1 })]), finished(devF({ findings, from: "security-reviewer" }), res()), p);
+    const recheck = { from: "security-reviewer", findings };
+    expect(t1.jobs).toEqual([{ role: "design-reviewer", mode: "work", subtaskId: "s1", input: { recheck } }]);
+    const t2 = transition(bs([sub({ spec: both, stepIndex: 1, loopCount: 1 })]),
+      finished({ role: "design-reviewer", mode: "work", subtaskId: "s1", input: { recheck } }, res()), p);
+    expect(t2.jobs).toEqual([{ role: "security-reviewer", mode: "work", subtaskId: "s1", input: { previousFindings: findings } }]);
+  });
+  it("S1: a verification-failure rework carries no findings to the next step", () => {
+    const t = transition(bs([sub({ spec: backend, loopCount: 1 })]),
+      finished(dev("s1", { verificationOutput: "2 failed", from: "qa" }), res()), p);
+    expect(t.jobs).toEqual([{ role: "qa", mode: "work", subtaskId: "s1", input: {} }]);
   });
   it("loopCount reaches 3 → subtask escalated + coordinator/summarize_blocker", () => {
     const t = transition(bs([sub({ spec: sec, stepIndex: 1, loopCount: 2 })]),
@@ -434,7 +454,7 @@ describe("building: per-subtask review loop", () => {
     expect(t).toEqual({ ...empty,
       subtaskPatches: [{ id: "s1", patch: { stage: "escalated", loopCount: 3 } }],
       jobs: [{ role: "coordinator", mode: "summarize_blocker", subtaskId: "s1", input: {
-        blockedJob: dev("s1", { findings }),
+        blockedJob: dev("s1", { findings, from: "security-reviewer" }),
         reason: "review loop cap (3) reached for subtask auth: still broken",
         fromRole: "security-reviewer", loopCount: 3,
       } }] });
@@ -453,7 +473,7 @@ describe("building: per-subtask review loop", () => {
     const t = transition(bs([sub({ spec: backend, stepIndex: 1 })]),
       { type: "verification", subtaskId: "s1", passed: false, output: "2 failed" }, p);
     expect(t).toEqual({ ...empty, subtaskPatches: [{ id: "s1", patch: { stepIndex: 0, loopCount: 1 } }],
-      jobs: [dev("s1", { verificationOutput: "2 failed" })] });
+      jobs: [dev("s1", { verificationOutput: "2 failed", from: "qa" })] });
   });
   it("verification failed at the loop cap → escalated", () => {
     const t = transition(bs([sub({ spec: backend, stepIndex: 1, loopCount: 2 })]),
@@ -461,7 +481,7 @@ describe("building: per-subtask review loop", () => {
     expect(t).toEqual({ ...empty,
       subtaskPatches: [{ id: "s1", patch: { stage: "escalated", loopCount: 3 } }],
       jobs: [{ role: "coordinator", mode: "summarize_blocker", subtaskId: "s1", input: {
-        blockedJob: dev("s1", { verificationOutput: "2 failed" }),
+        blockedJob: dev("s1", { verificationOutput: "2 failed", from: "qa" }),
         reason: "review loop cap (3) reached for subtask api: verification failed",
         fromRole: "qa", loopCount: 3,
       } }] });

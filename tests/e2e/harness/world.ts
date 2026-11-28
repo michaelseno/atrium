@@ -21,8 +21,11 @@ const TSX_LOADER = path.join(ROOT, "node_modules/tsx/dist/loader.mjs");
 const FAKE_BIN = path.join(ROOT, "tests/fixtures/bin");
 const GITHUB_REPO = "acme/demo";
 
-/** The child server's PATH: the fake gh first, node, the system tools. No Homebrew / ~/.local (real gh, real claude). */
-const SAFE_PATH = [FAKE_BIN, path.dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
+/**
+ * The child server's PATH: the fake gh first, a dir holding ONLY a `node` symlink (S2: the real node's
+ * own bin dir may also hold npm, a global `claude`, …), the system tools. No Homebrew / ~/.local.
+ */
+const safePath = (nodeBin: string) => [FAKE_BIN, nodeBin, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
 
 /** Canaries set in the server's env: the env allow-list must keep them from agents and project commands. */
 export const CANARIES = { AWS_SECRET_ACCESS_KEY: "canary-aws-secret", GH_TOKEN: "canary-gh-token" };
@@ -59,12 +62,29 @@ export class World {
   readonly scriptFile = path.join(this.root, "script", "script.json");
   readonly verifyEnvFile = path.join(this.root, "verify-env.txt");
   readonly serverLog = path.join(this.root, "server.log");
+  /** S2: the server's HOME — a throwaway dir with a minimal .gitconfig, never the developer's. */
+  readonly home = path.join(this.root, "home");
+  readonly nodeBin = path.join(this.root, "nodebin");
   projectId = "";
   port = 0;
   token = "";
   private child: ChildProcess | undefined;
 
   constructor(steps: Record<string, Json[]>, opts: { test?: string } = {}) {
+    try {
+      this.setup(steps, opts);
+    } catch (e) {
+      rmRetry(this.root); // S2: a failed construction leaves no temp dir behind
+      throw e;
+    }
+  }
+
+  private setup(steps: Record<string, Json[]>, opts: { test?: string }): void {
+    fs.mkdirSync(this.home);
+    fs.writeFileSync(path.join(this.home, ".gitconfig"),
+      "[user]\n\tname = Atrium E2E\n\temail = e2e@example.test\n[init]\n\tdefaultBranch = main\n");
+    fs.mkdirSync(this.nodeBin);
+    fs.symlinkSync(process.execPath, path.join(this.nodeBin, "node"));
     fs.mkdirSync(this.ghDir);
     fs.mkdirSync(path.dirname(this.scriptFile));
     fs.writeFileSync(this.scriptFile, JSON.stringify({ steps }, null, 2));
@@ -83,7 +103,7 @@ export class World {
     const test = opts.test ?? `env > '${this.verifyEnvFile}'; test -f greet.txt`;
     const reg = spawnSync(TSX, ["src/server/cli.ts", "project", "add", this.proj, "--name", "demo",
       "--test", test, "--deny", "secrets/**"], {
-      cwd: ROOT, encoding: "utf8", timeout: 60_000, env: { PATH: SAFE_PATH, HOME: process.env.HOME, ATRIUM_DATA_DIR: this.dataDir },
+      cwd: ROOT, encoding: "utf8", timeout: 60_000, env: { PATH: safePath(this.nodeBin), HOME: this.home, ATRIUM_DATA_DIR: this.dataDir },
     });
     if (reg.status !== 0) throw new Error(`project add failed: ${reg.stderr}${reg.stdout}`);
     const m = /registered demo \((\S+)\) github_repo=acme\/demo branch=main/.exec(reg.stdout);
@@ -103,7 +123,7 @@ export class World {
     const child = spawn(process.execPath, ["--import", pathToFileURL(TSX_LOADER).href, path.join(here, "server.ts")], {
       cwd: ROOT, stdio: ["ignore", "pipe", out],
       env: {
-        PATH: SAFE_PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: process.env.LANG, USER: process.env.USER,
+        PATH: safePath(this.nodeBin), HOME: this.home, TMPDIR: process.env.TMPDIR, LANG: process.env.LANG, USER: process.env.USER,
         SHELL: process.env.SHELL, ATRIUM_DATA_DIR: this.dataDir, ATRIUM_PORT: "0", ATRIUM_LOG_LEVEL: "warn",
         FAKE_CLAUDE_SCRIPT: this.scriptFile, FAKE_GH_DIR: this.ghDir, ...CANARIES,
       },
@@ -150,7 +170,7 @@ export class World {
   async dispose(): Promise<void> {
     await this.crash();
     for (const f of [...this.pidFiles(), path.join(this.ghDir, "gh-create.pid")]) killPidFile(f);
-    if (!process.env.ATRIUM_E2E_KEEP) fs.rmSync(this.root, { recursive: true, force: true });
+    if (!process.env.ATRIUM_E2E_KEEP) rmRetry(this.root);
   }
 
   private pidFiles(): string[] {
@@ -245,6 +265,11 @@ export class World {
 function readJsonl(f: string): Json[] {
   if (!fs.existsSync(f)) return [];
   return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+}
+
+/** S2: killed children may still be releasing files; retry instead of leaking the temp dir. */
+function rmRetry(dir: string): void {
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* best effort */ }
 }
 
 function killPidFile(f: string): void {

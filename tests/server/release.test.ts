@@ -170,7 +170,7 @@ describe("openPullRequest", () => {
     const pushes = fs.readFileSync(log, "utf8").split("\n").filter((l) => /(^| )push( |$)/.test(l));
     // M1: the reviewed SHA explicitly, to the task branch ref.
     const sha = g(s.task.worktree_path!, "rev-parse", "HEAD").trim();
-    expect(pushes).toEqual([`-c core.hooksPath=/dev/null push -u origin ${sha}:refs/heads/${s.branch}`]);
+    expect(pushes).toEqual([`-c core.hooksPath=/dev/null -c core.fsmonitor=false push -u origin ${sha}:refs/heads/${s.branch}`]);
     for (const l of pushes) expect(l).not.toMatch(/--force|--force-with-lease| -f\b/);
   });
 

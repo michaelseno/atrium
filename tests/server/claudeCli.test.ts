@@ -194,4 +194,35 @@ describe("ClaudeCliRunner", () => {
     try { process.kill(pid, 0); } catch { alive = false; }
     expect(alive).toBe(false);
   });
+
+  it("S8: after a timeout the group still gets SIGKILL after the grace period even if the direct child exited", async () => {
+    scenario("orphan");
+    const pidFile = join(dir, "orphan.pid");
+    process.env.FAKE_CLAUDE_PID_FILE = pidFile;
+    const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    let pid = 0;
+    try {
+      const started = Date.now();
+      const o = await runner({ killGraceMs: 400 }).run(req({ timeoutMs: 400 }));
+      expect(o).toMatchObject({ kind: "error", message: "timeout" });
+      // The direct child died on SIGTERM, so the run resolved before the grace period ended...
+      expect(Date.now() - started).toBeLessThan(400 + 400);
+      pid = Number(readFileSync(pidFile, "utf8"));
+      expect(alive(pid)).toBe(true); // ...while the SIGTERM-ignoring grandchild was still alive
+      await new Promise((r) => setTimeout(r, 700));
+      expect(alive(pid)).toBe(false); // the deferred group SIGKILL got it
+    } finally {
+      delete process.env.FAKE_CLAUDE_PID_FILE;
+      if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+    }
+  });
+
+  it("S7: output beyond the cap kills the run with 'output too large'", async () => {
+    scenario("flood");
+    const o = await runner({ maxOutputBytes: 256 * 1024 }).run(req({ timeoutMs: 20_000 }));
+    expect(o.kind).toBe("error");
+    if (o.kind !== "error") return;
+    expect(o.message).toMatch(/^output too large/);
+    expect(o.raw.length).toBeLessThanOrEqual(64 * 1024);
+  });
 });

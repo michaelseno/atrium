@@ -17,7 +17,7 @@ export interface GitOptions {
  * or a tracked core.hooksPath (e.g. `.husky/`) would otherwise run agent-controlled code with the
  * engine's environment. The project's own checks run through the verification commands instead.
  */
-export const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"] as const;
+export const NO_HOOKS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"] as const; // S9: fsmonitor runs a configured command too
 
 /** Run git with an args array (never a shell). Resolves with the exit code; rejects only if git cannot be spawned. */
 export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise<GitResult> {

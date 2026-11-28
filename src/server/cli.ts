@@ -2,7 +2,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { openDb } from "./db/connection";
 import { Repo } from "./db/repo";
-import { listProjects, registerProject } from "./projects/registry";
+import { listProjects, registerProject, splitDenyList } from "./projects/registry";
 
 const USAGE = `usage:
   atrium project add <path> --test "<cmd>" [--setup "<cmd>"] [--lint "<cmd>"] [--deny "<glob,glob>"] [--name <name>]
@@ -37,7 +37,7 @@ async function main(argv: string[]): Promise<number> {
       path: positionals[0]!, name: values.name,
       settings: {
         commands: { test: values.test, setup: values.setup, lint: values.lint },
-        deniedPaths: values.deny ? values.deny.split(",").map((s) => s.trim()).filter(Boolean) : [],
+        deniedPaths: values.deny ? splitDenyList(values.deny) : [],
       },
     });
     console.log(`registered ${p.name} (${p.id}) github_repo=${p.github_repo ?? "-"} branch=${p.settings.defaultBranch}`);

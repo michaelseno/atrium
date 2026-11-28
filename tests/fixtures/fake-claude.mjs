@@ -56,6 +56,21 @@ process.stdin.on("end", () => {
       setInterval(() => {}, 1000);
       break;
     }
+    case "orphan": {
+      // S8: a grandchild in the same process group that ignores SIGTERM and does NOT hold the pipes;
+      // the direct child dies on SIGTERM, so only a later group SIGKILL removes the grandchild.
+      const gc = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], { stdio: "ignore" });
+      writeFileSync(process.env.FAKE_CLAUDE_PID_FILE, String(gc.pid));
+      setInterval(() => {}, 1000);
+      break;
+    }
+    case "flood": {
+      // S7: unbounded output.
+      const chunk = "x".repeat(64 * 1024);
+      const pump = () => { while (process.stdout.write(chunk)) { /* fill the pipe */ } process.stdout.once("drain", pump); };
+      pump();
+      break;
+    }
     case "garbage":
       process.stdout.write("not json at all");
       break;

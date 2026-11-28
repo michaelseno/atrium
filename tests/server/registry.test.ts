@@ -5,7 +5,16 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { openDb } from "../../src/server/db/connection";
 import { Repo } from "../../src/server/db/repo";
-import { registerProject, listProjects, NotAGitRepoError, DuplicateProjectError } from "../../src/server/projects/registry";
+import { registerProject, listProjects, NotAGitRepoError, DuplicateProjectError, splitDenyList } from "../../src/server/projects/registry";
+
+describe("splitDenyList (S4: CLI --deny)", () => {
+  it("splits on commas outside braces only", () => {
+    expect(splitDenyList("src/{a,b}/**, .secrets/**,,config/*.{yml,yaml}")).toEqual(["src/{a,b}/**", ".secrets/**", "config/*.{yml,yaml}"]);
+    expect(splitDenyList("{a,{b,c}},d")).toEqual(["{a,{b,c}}", "d"]);
+    expect(splitDenyList("one")).toEqual(["one"]);
+    expect(splitDenyList(" , ")).toEqual([]);
+  });
+});
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-reg-"));
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));

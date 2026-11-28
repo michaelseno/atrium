@@ -18,11 +18,12 @@ describe("e2e scenarios", () => {
     w = new World(baseSteps({
       "dev-backend/work": [
         { status: "done", summary: "v1", files: { "greet.txt": "hello <name>\n" } },
-        { status: "done", summary: "v2 escapes input", expectInPrompt: ["## Job input", "\"findings\"", FINDING], files: { "greet.txt": "hello &lt;name&gt;\n" } },
+        { status: "done", summary: "v2 escapes input", expectInPrompt: ["## Findings to address (raised by security-reviewer)", FINDING], files: { "greet.txt": "hello &lt;name&gt;\n" } },
       ],
       "security-reviewer/work": [
         { status: "changes_requested", summary: "unsafe", findings: [{ severity: "major", message: FINDING, file: "greet.txt" }] },
-        { status: "done", summary: "fixed" },
+        // S1: the reviewer sees its own earlier finding when it re-reviews.
+        { status: "done", summary: "fixed", expectInPrompt: ["## Findings you raised in the previous round", FINDING] },
       ],
     }, { ...SUBTASK, tags: ["security"] }), { test: "grep -q '&lt;' greet.txt" });
     await w.start();
@@ -69,8 +70,13 @@ describe("e2e scenarios", () => {
     expect(paused).toMatchObject({ runner: "claude-cli", backoffLevel: 1 });
     const pausedUntil = Date.parse(paused.pausedUntil);
     expect(pausedUntil).toBeGreaterThan(Date.now() - 1000);
-    const activity = await w.ok("GET", "/api/agents/activity");
-    expect(activity.roles.find((r: Json) => r.role === "dev-backend")).toMatchObject({ state: "waiting", reason: "limit", taskId: id });
+    // S2: poll — the job's waiting state is written in the same transaction as the pause, but the
+    // runner endpoint can be observed a tick earlier on a loaded machine.
+    const devActivity = await waitFor("dev-backend waiting on the limit", async () => {
+      const r = (await w!.ok("GET", "/api/agents/activity")).roles.find((x: Json) => x.role === "dev-backend");
+      return r?.state === "waiting" ? r : null;
+    }, 10_000);
+    expect(devActivity).toMatchObject({ state: "waiting", reason: "limit", taskId: id });
     // A pause, not an escalation.
     expect(((await w.task(id)).decisions as Json[])).toEqual([]);
 

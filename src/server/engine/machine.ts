@@ -275,7 +275,8 @@ function rework(
   const { sub, steps } = cur;
   const loopCount = sub.loopCount + 1;
   const di = devStepIndex(steps);
-  const devJob = mkJob(steps[di]!.role as Role, stepMode(steps[di]!), input, sub.id);
+  // S1: the dev job names the role whose findings / failed verification it addresses.
+  const devJob = mkJob(steps[di]!.role as Role, stepMode(steps[di]!), { ...input, from: fromRole }, sub.id);
   if (loopCount >= p.subtask.maxLoops) {
     const reason = `review loop cap (${p.subtask.maxLoops}) reached for subtask ${sub.key}: ${why}`;
     return merge(escalate(devJob, reason, p, { fromRole, loopCount }), {
@@ -340,10 +341,24 @@ export function buildingTransition(state: TaskState, event: EngineEvent, p: Pipe
     const next = steps[ni]!;
     return merge(t, {
       subtaskPatches: [{ id: sub.id, patch: { stepIndex: ni } }],
-      jobs: [mkJob(next.role as Role, stepMode(next), {}, sub.id)],
+      jobs: [mkJob(next.role as Role, stepMode(next), recheckInput(job, next), sub.id)],
     });
   }
   return merge(t, completeSubtask(state, sub, p));
+}
+
+type Recheck = { from: string; findings: unknown[] };
+/**
+ * S1: after rework, the reviewer that raised the findings gets them back as `previousFindings`.
+ * Steps in between pass them along as `recheck` (reviewers that pass do not consume them).
+ */
+function recheckInput(job: JobSpec, next: Step): Record<string, unknown> {
+  const i = job.input;
+  let carry: Recheck | undefined;
+  if (typeof i.from === "string" && Array.isArray(i.findings) && i.findings.length) carry = { from: i.from, findings: i.findings };
+  else if (i.recheck && typeof i.recheck === "object") carry = i.recheck as Recheck;
+  if (!carry) return {};
+  return next.role === carry.from ? { previousFindings: carry.findings } : { recheck: carry };
 }
 
 // ---------------------------------------------------------------- escalation

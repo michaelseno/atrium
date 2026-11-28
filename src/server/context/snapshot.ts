@@ -113,14 +113,18 @@ export async function buildSnapshot(project: Project, opts: { gh?: GhExec; taskT
   const base = project.settings.defaultBranch;
   let behindBy = 0, aheadBy = 0;
   let lr = await git(cwd, ["rev-list", "--left-right", "--count", `${base}...origin/${base}`]);
-  if (lr.code !== 0) lr = await git(cwd, ["rev-list", "--left-right", "--count", `HEAD...origin/${base}`]);
+  let compared = `Base branch ${base}`;
+  if (lr.code !== 0) {
+    lr = await git(cwd, ["rev-list", "--left-right", "--count", `HEAD...origin/${base}`]);
+    compared = "HEAD"; // S5: no local base branch; the count is for the checkout's HEAD
+  }
   if (lr.code !== 0) {
     warnings.push(`Cannot compare ${base} with origin/${base}: ${lr.stderr.trim().split("\n")[0] || "unknown error"}`);
   } else {
     const [a, b] = lr.stdout.trim().split(/\s+/).map(Number);
     aheadBy = a || 0; behindBy = b || 0;
   }
-  if (behindBy > 0) warnings.push(`Base branch ${base} is behind origin/${base} by ${behindBy} commit(s)`);
+  if (behindBy > 0) warnings.push(`${compared} is behind origin/${base} by ${behindBy} commit(s)`);
 
   const github: Snapshot["github"] = { available: false, issues: [], openPrs: [], recentMergedPrs: [], ci: [] };
   if (!project.github_repo) {

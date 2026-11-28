@@ -797,6 +797,31 @@ describe("Engine", () => {
     }, 60_000);
   });
 
+  it("S1: reviewer findings reach the dev (named) and come back to that reviewer as previousFindings", async () => {
+    const SEC = { ...S1, key: "sec", title: "Auth", tags: ["security"] };
+    const finding = { severity: "major" as const, message: "token not checked", file: "auth.ts" };
+    const { repo, engine, runner } = setup(happy({
+      "security-reviewer/work": (_c, k) => (k === 1 ? ok({ status: "changes_requested", summary: "unsafe", findings: [finding] }) : done()),
+    }, [SEC]));
+    const { project } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "Findings", idea: "i" });
+    await engine.runUntilIdle();
+    await engine.lock(task.id);
+    await engine.runUntilIdle();
+    const jobs = repo.listJobs({ taskId: task.id });
+    const devJobs = jobs.filter((j) => j.role === "dev-backend");
+    expect(JSON.parse(devJobs[1]!.input_json)).toEqual({ findings: [finding], from: "security-reviewer" });
+    const revJobs = jobs.filter((j) => j.role === "security-reviewer");
+    expect(JSON.parse(revJobs[1]!.input_json)).toEqual({ previousFindings: [finding] });
+    const devPrompt = runner.calls.filter((c) => c.role === "dev-backend")[1]!.user;
+    expect(devPrompt).toContain("## Findings to address (raised by security-reviewer)");
+    expect(devPrompt).toContain("- [major] token not checked (file: auth.ts)");
+    const revPrompt = runner.calls.filter((c) => c.role === "security-reviewer")[1]!.user;
+    expect(revPrompt).toContain("## Findings you raised in the previous round");
+    expect(revPrompt).toContain("token not checked");
+    expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+  }, 60_000);
+
   it("a commit that throws escalates instead of crashing", async () => {
     const { repo, bus, runner } = setup(happy({}, [S1]));
     const engine = new Engine({
