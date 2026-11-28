@@ -26,7 +26,7 @@ import { loadPipeline, type PipelineDef } from "../pipelines/schema";
 import { loadSettings, policyVersion, resolvePaths } from "../config";
 import { transition, type EngineEvent, type Transition } from "./machine";
 import {
-  applyEffects, attemptOf, jobRef, loadTaskState,
+  applyEffects, attemptOf, isCrash, jobRef, loadTaskState,
   type CommitFn, type EffectsCtx, type Feedback, type VerifyFn,
 } from "./effects";
 import { executeSideEffects } from "./sideEffects";
@@ -48,6 +48,8 @@ export interface EngineOptions {
   pollMs?: number;
   verify?: VerifyFn;
   commit?: CommitFn;
+  /** Test-only fault injection (see effects.SimulatedCrash). */
+  fault?: EffectsCtx["fault"];
 }
 
 export type DispatchResult = { ok: true } | { ok: false; error: string };
@@ -92,6 +94,7 @@ export class Engine {
       commit: opts.commit ?? guardedCommit,
       runnerFor: (role) => loadSettings(this.repo).runnerFor(role),
       pipelineFor: (task) => this.pipeline(task.pipeline_id),
+      ...(opts.fault ? { fault: opts.fault } : {}),
     };
   }
 
@@ -364,6 +367,7 @@ export class Engine {
     try {
       fb = await executeSideEffects(row, this.ctx);
     } catch (e) {
+      if (isCrash(e)) throw e; // simulated process death: leave the row pending for recover()
       const msg = (e as Error).message;
       this.repo.db.transaction(() => {
         this.repo.finishEffect(row.id, "failed", msg);

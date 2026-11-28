@@ -11,7 +11,8 @@ import type { AgentResult, JobRow, ProjectRow, Role } from "../../src/server/dom
 import type { RunOutcome, RunRequest, Runner } from "../../src/server/runners/types";
 import { ClaudeCliRunner } from "../../src/server/runners/claudeCli";
 import type { GhExec } from "../../src/server/context/snapshot";
-import { Engine, agentActivity, checkGuardrails } from "../../src/server/engine/scheduler";
+import { Engine, agentActivity, checkGuardrails, type EngineOptions } from "../../src/server/engine/scheduler";
+import { SimulatedCrash } from "../../src/server/engine/effects";
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atrium-sched-")));
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -78,14 +79,14 @@ function mkProject(repo: Repo): { project: ProjectRow; owner: string; origin: st
 }
 
 const T0 = new Date("2026-11-28T12:00:00.000Z");
-function setup(script: Script | Runner, opts: { concurrency?: number; repo?: Repo; dataDir?: string } = {}) {
+function setup(script: Script | Runner, opts: { concurrency?: number; repo?: Repo; dataDir?: string; gh?: GhExec; fault?: EngineOptions["fault"] } = {}) {
   const repo = opts.repo ?? new Repo(openDb(":memory:"));
   const bus = new EventBus(repo.db);
   const clock = { t: new Date(T0) };
   const runner = typeof script === "function" ? new ScriptedRunner(script) : script;
   if (opts.concurrency) repo.setSetting("concurrency", opts.concurrency);
   const dataDir = opts.dataDir ?? path.join(tmp, `data${n++}`);
-  const engine = new Engine({ repo, bus, runner, gh: fakeGh, now: () => clock.t, dataDir, pollMs: 50 });
+  const engine = new Engine({ repo, bus, runner, gh: opts.gh ?? fakeGh, now: () => clock.t, dataDir, pollMs: 50, ...(opts.fault ? { fault: opts.fault } : {}) });
   engines.push(engine);
   return { repo, bus, engine, clock, runner: runner as ScriptedRunner, dataDir };
 }
@@ -348,6 +349,79 @@ describe("Engine", () => {
     await engine.runUntilIdle();
     expect(repo.getTask(task.id)!.stage).toBe("pr_opened");
   }, 60_000);
+
+  describe("crash injection on the effects outbox", () => {
+    /** GitHub fake with shared state across the "dead" and the rebooted engine. */
+    function ghWorld(crashAt: "none" | "after_push" | "after_create") {
+      const w = { creates: 0, prUrl: null as string | null, crashAt, gh: (async () => ({ stdout: "", code: 1 })) as GhExec };
+      w.gh = async (args) => {
+        if (args[0] === "pr" && args[1] === "list" && args.includes("--head")) {
+          // first call after the push: the process dies here
+          if (w.crashAt === "after_push") { w.crashAt = "none"; throw new SimulatedCrash("after_push"); }
+          return { stdout: JSON.stringify(w.prUrl ? [{ url: w.prUrl }] : []), code: 0 };
+        }
+        if (args[0] === "pr" && args[1] === "create") {
+          w.creates++; w.prUrl = PR_URL;
+          if (w.crashAt === "after_create") { w.crashAt = "none"; throw new SimulatedCrash("after_create"); }
+          return { stdout: PR_URL + "\n", code: 0 };
+        }
+        return { stdout: "", code: 1 };
+      };
+      return w;
+    }
+
+    async function crashThenReboot(o: { crashAt: "after_commit" | "after_push" | "after_create" }) {
+      const world = ghWorld(o.crashAt === "after_commit" ? "none" : o.crashAt);
+      let crashCommit = o.crashAt === "after_commit";
+      const a = setup(happy({}, [S1]), {
+        gh: world.gh,
+        fault: (point) => { if (point === "after_commit" && crashCommit) { crashCommit = false; throw new SimulatedCrash(point); } },
+      });
+      const { project, origin } = mkProject(a.repo);
+      const task = await a.engine.createTask({ projectId: project.id, title: "Crash", idea: "i" });
+      await a.engine.runUntilIdle();
+      await a.engine.lock(task.id);
+      await a.engine.runUntilIdle();
+      if (o.crashAt === "after_commit") {
+        expect(a.repo.getTask(task.id)!.stage).toBe("building");
+        expect(a.repo.listEffects({ taskId: task.id, status: "pending" })).toHaveLength(1);
+      } else {
+        await a.engine.approve(task.id);
+        await a.engine.runUntilIdle();
+        expect(a.repo.getTask(task.id)!.stage).toBe("releasing");
+        expect(a.repo.listEffects({ taskId: task.id, status: "pending" })).toHaveLength(1);
+      }
+      await a.engine.stop();
+
+      // Reboot on the same database and data dir.
+      const b = setup(happy({}, [S1]), { repo: a.repo, dataDir: a.dataDir, gh: world.gh });
+      await b.engine.recover();
+      await b.engine.runUntilIdle();
+      if (o.crashAt === "after_commit") {
+        expect(b.repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+        await b.engine.approve(task.id);
+        await b.engine.runUntilIdle();
+      }
+      const t = b.repo.getTask(task.id)!;
+      expect(t.stage).toBe("pr_opened");
+      expect(t.pr_url).toBe(PR_URL);
+      expect(world.creates).toBe(1);
+      expect(branchLog(t.worktree_path!).filter((x) => /^atrium: s1:/.test(x))).toEqual(["atrium: s1: API"]);
+      expect(g(origin, "rev-parse", t.branch!).trim()).toBe(g(t.worktree_path!, "rev-parse", "HEAD").trim());
+      expect(b.repo.listEffects({ taskId: task.id, status: "pending" })).toHaveLength(0);
+      expect(b.repo.listDecisions({ taskId: task.id, status: "open" })).toHaveLength(0);
+      const dev = b.repo.listJobs({ taskId: task.id }).find((j) => j.role === "dev-backend")!;
+      expect(g(t.worktree_path!, "log", "-1", "--format=%s", dev.commit_sha!).trim()).toBe("atrium: s1: API");
+      return { repo: b.repo, task };
+    }
+
+    it("dies after commit, before the outbox row is marked done", async () => {
+      const { repo, task } = await crashThenReboot({ crashAt: "after_commit" });
+      expect(types(repo, task.id).filter((e) => e.type === "commit").map((e) => JSON.parse(e.payload_json).recovered)).toEqual([true]);
+    }, 60_000);
+    it("dies after push, before PR creation", async () => { await crashThenReboot({ crashAt: "after_push" }); }, 60_000);
+    it("dies after PR creation, before pr_opened", async () => { await crashThenReboot({ crashAt: "after_create" }); }, 60_000);
+  });
 
   it("escalation flow", async () => {
     const { repo, engine } = setup(happy({

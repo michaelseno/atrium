@@ -14,7 +14,7 @@ import { openPullRequest } from "../release/release";
 import { toProject } from "../projects/registry";
 import type { EngineEvent } from "./machine";
 import { applicableSteps } from "./subtasks";
-import { dateOf, jobRef, slugOf, stripId, type EffectsCtx, type Feedback, type SideEffects } from "./effects";
+import { dateOf, isCrash, jobRef, slugOf, stripId, type EffectsCtx, type Feedback, type SideEffects } from "./effects";
 
 const DOC_DIR = { design: "docs/architecture", ui: "docs/uiux", qa: "docs/qa" } as const;
 const DOC_SUFFIX = { design: "design", ui: "ui", qa: "qa" } as const;
@@ -67,6 +67,7 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
       repo.insertSnapshot({ taskId, phase: fx.snapshot, json: snap });
       bus.append(taskId, "snapshot", { phase: fx.snapshot, warnings: snap.warnings.length, github: snap.github.available });
     } catch (e) {
+    if (isCrash(e)) throw e;
       bus.append(taskId, "warning", { message: `context snapshot failed: ${(e as Error).message}` });
     }
   }
@@ -93,7 +94,7 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
     const { task, project } = projectOf();
     const wt = requireWorktree(task);
     let r: { passed: boolean; output: string };
-    try { r = await ctx.verify(wt, project.settings); } catch (e) { r = { passed: false, output: `verification error: ${(e as Error).message}` }; }
+    try { r = await ctx.verify(wt, project.settings); } catch (e) { if (isCrash(e)) throw e; r = { passed: false, output: `verification error: ${(e as Error).message}` }; }
     if (!fx.verify.subtaskId) {
       // Final verification: bind the owner's approval to exactly this commit (amendment 4).
       const head = r.passed ? (await git(wt, ["rev-parse", "HEAD"])).stdout.trim() || null : null;
@@ -112,6 +113,7 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
       repo.updateTask(taskId, { prUrl: url });
       return { kind: "event", event: { type: "pr_opened", url } };
     } catch (e) {
+    if (isCrash(e)) throw e;
       const msg = (e as Error).message;
       bus.append(taskId, "pr_failed", { error: msg });
       const src = fx.openPr.jobId ? repo.getJob(fx.openPr.jobId) : undefined;
@@ -139,6 +141,7 @@ async function commitStep(c: NonNullable<SideEffects["commit"]>, ctx: EffectsCtx
   try {
     r = await ctx.commit(wt, project.settings, c.message);
   } catch (e) {
+    if (isCrash(e)) throw e;
     const msg = (e as Error).message;
     bus.append(taskId, "commit_failed", { jobId: c.jobId, error: msg });
     const sub = repo.getSubtask(c.subtaskId)!;
@@ -155,12 +158,23 @@ async function commitStep(c: NonNullable<SideEffects["commit"]>, ctx: EffectsCtx
     };
   }
   if (r.committed) {
+    ctx.fault?.("after_commit");
     const sha = (await git(wt, ["rev-parse", "HEAD"])).stdout.trim();
     repo.updateJob(c.jobId, { commitSha: sha });
     bus.append(taskId, "commit", { jobId: c.jobId, subtaskId: c.subtaskId, sha, message: c.message });
     return null;
   }
   if (r.blocked.length === 0) {
+    // Nothing to commit. After a crash between the commit and recording it, HEAD is that commit:
+    // attribute it to the job instead of committing again.
+    const head = await git(wt, ["log", "-1", "--format=%H%x00%s"]);
+    const [sha, subject] = head.stdout.trim().split("\0");
+    const claimed = sha ? repo.db.prepare("SELECT 1 FROM jobs WHERE commit_sha = ?").get(sha) : undefined;
+    if (sha && subject === `atrium: ${c.message}` && !claimed) {
+      repo.updateJob(c.jobId, { commitSha: sha });
+      bus.append(taskId, "commit", { jobId: c.jobId, subtaskId: c.subtaskId, sha, message: c.message, recovered: true });
+      return null;
+    }
     bus.append(taskId, "commit_empty", { jobId: c.jobId, subtaskId: c.subtaskId });
     return null;
   }

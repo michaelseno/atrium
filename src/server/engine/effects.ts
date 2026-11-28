@@ -34,7 +34,15 @@ export interface EffectsCtx {
   commit: CommitFn;
   runnerFor: (role: JobSpec["role"]) => string;
   pipelineFor: (task: TaskRow) => PipelineDef;
+  /** Test-only fault injection: called at named points; throwing SimulatedCrash there "kills" the process. */
+  fault?: (point: "after_commit") => void;
 }
+
+/** Thrown by fault injection to simulate the process dying: never caught as an ordinary failure. */
+export class SimulatedCrash extends Error {
+  constructor(point: string) { super(`simulated crash at ${point}`); this.name = "SimulatedCrash"; }
+}
+export const isCrash = (e: unknown): boolean => e instanceof SimulatedCrash;
 
 /** Side effects of one applied Transition, persisted in `pending_effects.payload_json`. */
 export interface SideEffects {
