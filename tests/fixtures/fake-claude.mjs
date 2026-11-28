@@ -1,7 +1,9 @@
 #!/usr/bin/env node
-// Fake `claude` binary for tests. Scenario via FAKE_CLAUDE_SCENARIO.
+// Fake `claude` binary for tests. Scenario via FAKE_CLAUDE_SCENARIO, or a per-role script via
+// FAKE_CLAUDE_SCRIPT (e2e, see runScript below; it takes precedence when set).
 import { writeFileSync, readFileSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { runScript } from "./fake-claude-script.mjs";
 
 if (process.argv.includes("--version")) { process.stdout.write("9.9.9 (Fake Claude)\n"); process.exit(0); }
 
@@ -11,6 +13,7 @@ let stdin = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => (stdin += c));
 process.stdin.on("end", () => {
+  if (process.env.FAKE_CLAUDE_SCRIPT) { runScript(process.env.FAKE_CLAUDE_SCRIPT, stdin); return; }
   if (argvFile) {
     const pf = process.argv[process.argv.indexOf("--append-system-prompt-file") + 1];
     let systemPrompt = null, promptMode = null;
