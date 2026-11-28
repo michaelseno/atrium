@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { loadPipeline, parsePipeline } from "../../src/server/pipelines/schema";
-import { transition, type TaskState, type EngineEvent } from "../../src/server/engine/machine";
+import { transition, type TaskState, type EngineEvent, type SubtaskState } from "../../src/server/engine/machine";
+import { newSubtaskRef } from "../../src/server/engine/subtasks";
 import type { AgentResult, JobSpec, SubtaskSpec } from "../../src/server/domain/types";
 
 const p = loadPipeline("sdlc");
@@ -72,26 +73,34 @@ describe("planning", () => {
   });
   it("architect done without ui → stage building", () => {
     const t = transition(st({ stage: "planning" }), finished(arch, res({ data: { subtasks: [backend] } })), p);
-    expect(t).toEqual({ ...empty, stage: "building", newSubtasks: [backend] });
+    expect(t).toEqual({ ...empty, stage: "building", newSubtasks: [backend],
+      subtaskPatches: [{ id: newSubtaskRef("api"), patch: { stage: "in_progress", stepIndex: 0 } }],
+      jobs: [{ role: "dev-backend", mode: "work", subtaskId: newSubtaskRef("api"), input: {} }] });
   });
-  it("uiux done → stage building", () => {
+  it("uiux done → stage building, first ready subtask (from state.subtasks) starts", () => {
+    const subtasks: SubtaskState[] = [
+      { id: "s2", key: "screen", stage: "pending", stepIndex: 0, loopCount: 0, spec: ui },
+      { id: "s1", key: "api", stage: "pending", stepIndex: 0, loopCount: 0, spec: backend },
+    ];
+    const t = transition(st({ stage: "planning", subtasks }), finished({ role: "uiux", mode: "work", input: {} }, res()), p);
+    expect(t).toEqual({ ...empty, stage: "building",
+      subtaskPatches: [{ id: "s1", patch: { stage: "in_progress", stepIndex: 0 } }],
+      jobs: [{ role: "dev-backend", mode: "work", subtaskId: "s1", input: {} }] });
+  });
+  it("uiux done with no known subtasks → error", () => {
     const t = transition(st({ stage: "planning" }), finished({ role: "uiux", mode: "work", input: {} }, res()), p);
-    expect(t).toEqual({ ...empty, stage: "building" });
+    expect(t.jobs).toEqual([]);
+    expect(t.error).toMatch(/no subtasks/);
   });
   it("step completion resets agentQuestionsThisStep", () => {
     const t = transition(st({ stage: "planning", agentQuestionsThisStep: 1 }),
       finished(arch, res({ data: { subtasks: [backend] } })), p);
-    expect(t).toEqual({ ...empty, stage: "building", newSubtasks: [backend], agentQuestionsThisStep: 0 });
+    expect(t).toEqual({ ...empty, stage: "building", newSubtasks: [backend], agentQuestionsThisStep: 0,
+      subtaskPatches: [{ id: newSubtaskRef("api"), patch: { stage: "in_progress", stepIndex: 0 } }],
+      jobs: [{ role: "dev-backend", mode: "work", subtaskId: newSubtaskRef("api"), input: {} }] });
   });
 });
 
-describe("building seam", () => {
-  it("building-stage job events are delegated to the (Task 6) seam: no-op for now", () => {
-    const t = transition(st({ stage: "building" }),
-      finished({ role: "dev-backend", mode: "work", subtaskId: "s1", input: {} }, res()), p);
-    expect(t).toEqual(empty);
-  });
-});
 
 describe("final_review", () => {
   const fr = st({ stage: "final_review" });
@@ -169,7 +178,8 @@ describe("escalation", () => {
   });
   it("blocked subtask job keeps its subtaskId on the coordinator job", () => {
     const sj: JobSpec = { role: "dev-backend", mode: "work", subtaskId: "s1", input: {} };
-    const t = transition(st({ stage: "building" }), finished(sj, res({ status: "blocked", summary: "stuck" })), p);
+    const s1: SubtaskState = { id: "s1", key: "api", stage: "in_progress", stepIndex: 0, loopCount: 0, spec: backend };
+    const t = transition(st({ stage: "building", subtasks: [s1] }), finished(sj, res({ status: "blocked", summary: "stuck" })), p);
     expect(t.jobs).toEqual([{ role: "coordinator", mode: "summarize_blocker", subtaskId: "s1",
       input: { blockedJob: sj, reason: "stuck", fromRole: "dev-backend" } }]);
   });
@@ -335,5 +345,198 @@ describe("fix round 1", () => {
       .agentQuestionsThisStep).toBe(0);
     expect(transition(st({ stage: "awaiting_approval", ...fa }), { type: "owner_approved" }, p)
       .agentQuestionsThisStep).toBe(0);
+  });
+});
+
+describe("architect subtask graph validation", () => {
+  const arch: JobSpec = { role: "architect", mode: "work", input: { a: 1 } };
+  const cyc = [{ ...backend, dependsOn: ["screen"] }, ui];
+  it("invalid architect output → architect/work with input.rejection naming the problem", () => {
+    const t = transition(st({ stage: "planning" }), finished(arch, res({ data: { subtasks: cyc } })), p);
+    expect(t).toEqual({ ...empty, jobs: [{ role: "architect", mode: "work",
+      input: { a: 1, rejection: "dependency cycle: api -> screen -> api" } }] });
+  });
+  it("unknown dependency → rejection reason", () => {
+    const t = transition(st({ stage: "planning" }),
+      finished(arch, res({ data: { subtasks: [{ ...backend, dependsOn: ["X"] }] } })), p);
+    expect(t.jobs[0]?.input.rejection).toBe("unknown dependency X in subtask api");
+  });
+  it("second invalid output → escalation (coordinator/summarize_blocker)", () => {
+    const again: JobSpec = { role: "architect", mode: "work", input: { a: 1, rejection: "duplicate key api" } };
+    const t = transition(st({ stage: "planning" }), finished(again, res({ data: { subtasks: cyc } })), p);
+    const blockedJob = { role: "architect", mode: "work", input: { a: 1, rejection: "dependency cycle: api -> screen -> api" } };
+    expect(t).toEqual({ ...empty, jobs: [{ role: "coordinator", mode: "summarize_blocker",
+      input: { blockedJob, reason: "architect output rejected twice: dependency cycle: api -> screen -> api", fromRole: "architect" } }] });
+  });
+  it("second invalid output with a bad shape also escalates", () => {
+    const again: JobSpec = { role: "architect", mode: "replan", input: { rejection: "no subtasks" } };
+    const t = transition(st({ stage: "planning" }), finished(again, res()), p);
+    expect(t.jobs).toHaveLength(1);
+    expect(t.jobs[0]).toMatchObject({ role: "coordinator", mode: "summarize_blocker" });
+  });
+});
+
+describe("building: per-subtask review loop", () => {
+  const sec: SubtaskSpec = { key: "auth", title: "Auth", description: "d", acceptance: ["a"],
+    area: "backend", tags: ["security"], dependsOn: [] };
+  const sub = (over: Partial<SubtaskState> & { spec: SubtaskSpec }): SubtaskState =>
+    ({ id: "s1", key: over.spec.key, stage: "in_progress", stepIndex: 0, loopCount: 0, ...over });
+  const bs = (subtasks: SubtaskState[], over: Partial<TaskState> = {}) => st({ stage: "building", subtasks, ...over });
+  const dev = (id = "s1", input: Record<string, unknown> = {}): JobSpec =>
+    ({ role: "dev-backend", mode: "work", subtaskId: id, input });
+  const findings = [{ severity: "major" as const, message: "token not checked" }];
+  const pending2: SubtaskState = { id: "s2", key: "screen", stage: "pending", stepIndex: 0, loopCount: 0, spec: ui };
+
+  it("dev done → commit + next step job", () => {
+    const t = transition(bs([sub({ spec: sec })]), finished(dev(), res()), p);
+    expect(t).toEqual({ ...empty, commit: { subtaskId: "s1", message: "auth: Auth" },
+      subtaskPatches: [{ id: "s1", patch: { stepIndex: 1 } }],
+      jobs: [{ role: "security-reviewer", mode: "work", subtaskId: "s1", input: {} }] });
+  });
+  it("dev done on a rework loop → commit message notes the loop", () => {
+    const t = transition(bs([sub({ spec: backend, loopCount: 2 })]), finished(dev(), res()), p);
+    expect(t).toEqual({ ...empty, commit: { subtaskId: "s1", message: "api: API (rework 2)" },
+      subtaskPatches: [{ id: "s1", patch: { stepIndex: 1 } }],
+      jobs: [{ role: "qa", mode: "work", subtaskId: "s1", input: {} }] });
+  });
+  it("step completion resets agentQuestionsThisStep", () => {
+    const t = transition(bs([sub({ spec: sec })], { agentQuestionsThisStep: 1 }), finished(dev(), res()), p);
+    expect(t.agentQuestionsThisStep).toBe(0);
+  });
+  it("frontend+ui subtask: dev-frontend done → design-reviewer", () => {
+    const t = transition(bs([sub({ spec: { ...ui, dependsOn: [] } })]),
+      finished({ role: "dev-frontend", mode: "work", subtaskId: "s1", input: {} }, res()), p);
+    expect(t.jobs).toEqual([{ role: "design-reviewer", mode: "work", subtaskId: "s1", input: {} }]);
+  });
+  it("reviewer done → next step (qa)", () => {
+    const t = transition(bs([sub({ spec: sec, stepIndex: 1 })]),
+      finished({ role: "security-reviewer", mode: "work", subtaskId: "s1", input: {} }, res()), p);
+    expect(t).toEqual({ ...empty, subtaskPatches: [{ id: "s1", patch: { stepIndex: 2 } }],
+      jobs: [{ role: "qa", mode: "work", subtaskId: "s1", input: {} }] });
+  });
+  it("reviewer changes_requested → job dev with findings, loopCount+1", () => {
+    const t = transition(bs([sub({ spec: sec, stepIndex: 1 })], { agentQuestionsThisStep: 1 }),
+      finished({ role: "security-reviewer", mode: "work", subtaskId: "s1", input: {} },
+        res({ status: "changes_requested", findings })), p);
+    expect(t).toEqual({ ...empty, agentQuestionsThisStep: 0,
+      subtaskPatches: [{ id: "s1", patch: { stepIndex: 0, loopCount: 1 } }],
+      jobs: [dev("s1", { findings })] });
+  });
+  it("loopCount reaches 3 → subtask escalated + coordinator/summarize_blocker", () => {
+    const t = transition(bs([sub({ spec: sec, stepIndex: 1, loopCount: 2 })]),
+      finished({ role: "security-reviewer", mode: "work", subtaskId: "s1", input: {} },
+        res({ status: "changes_requested", summary: "still broken", findings })), p);
+    expect(t).toEqual({ ...empty,
+      subtaskPatches: [{ id: "s1", patch: { stage: "escalated", loopCount: 3 } }],
+      jobs: [{ role: "coordinator", mode: "summarize_blocker", subtaskId: "s1", input: {
+        blockedJob: dev("s1", { findings }),
+        reason: "review loop cap (3) reached for subtask auth: still broken",
+        fromRole: "security-reviewer", loopCount: 3,
+      } }] });
+  });
+  it("changes_requested from the dev step itself → escalation", () => {
+    const t = transition(bs([sub({ spec: backend })]), finished(dev(), res({ status: "changes_requested", summary: "?" })), p);
+    expect(t.jobs[0]).toMatchObject({ role: "coordinator", mode: "summarize_blocker", subtaskId: "s1" });
+    expect(t.subtaskPatches).toEqual([]);
+  });
+  it("qa done → verify", () => {
+    const t = transition(bs([sub({ spec: backend, stepIndex: 1 })]),
+      finished({ role: "qa", mode: "work", subtaskId: "s1", input: {} }, res()), p);
+    expect(t).toEqual({ ...empty, verify: { subtaskId: "s1" } });
+  });
+  it("verification failed → dev job with output, loopCount+1", () => {
+    const t = transition(bs([sub({ spec: backend, stepIndex: 1 })]),
+      { type: "verification", subtaskId: "s1", passed: false, output: "2 failed" }, p);
+    expect(t).toEqual({ ...empty, subtaskPatches: [{ id: "s1", patch: { stepIndex: 0, loopCount: 1 } }],
+      jobs: [dev("s1", { verificationOutput: "2 failed" })] });
+  });
+  it("verification failed at the loop cap → escalated", () => {
+    const t = transition(bs([sub({ spec: backend, stepIndex: 1, loopCount: 2 })]),
+      { type: "verification", subtaskId: "s1", passed: false, output: "2 failed" }, p);
+    expect(t).toEqual({ ...empty,
+      subtaskPatches: [{ id: "s1", patch: { stage: "escalated", loopCount: 3 } }],
+      jobs: [{ role: "coordinator", mode: "summarize_blocker", subtaskId: "s1", input: {
+        blockedJob: dev("s1", { verificationOutput: "2 failed" }),
+        reason: "review loop cap (3) reached for subtask api: verification failed",
+        fromRole: "qa", loopCount: 3,
+      } }] });
+  });
+  it("verification passed → subtask done, next ready subtask's first job", () => {
+    const t = transition(bs([sub({ spec: backend, stepIndex: 1 }), pending2]),
+      { type: "verification", subtaskId: "s1", passed: true, output: "ok" }, p);
+    expect(t).toEqual({ ...empty,
+      subtaskPatches: [{ id: "s1", patch: { stage: "done" } }, { id: "s2", patch: { stage: "in_progress", stepIndex: 0 } }],
+      jobs: [{ role: "dev-frontend", mode: "work", subtaskId: "s2", input: {} }] });
+  });
+  it("all done → stage final_review + job qa/final", () => {
+    const done0: SubtaskState = { id: "s0", key: "zero", stage: "done", stepIndex: 1, loopCount: 0, spec: { ...backend, key: "zero" } };
+    const t = transition(bs([done0, sub({ spec: backend, stepIndex: 1 })]),
+      { type: "verification", subtaskId: "s1", passed: true, output: "ok" }, p);
+    expect(t).toEqual({ ...empty, stage: "final_review",
+      subtaskPatches: [{ id: "s1", patch: { stage: "done" } }],
+      jobs: [{ role: "qa", mode: "final", input: {} }] });
+  });
+  it("passed but the remaining subtask depends on an escalated one → waits", () => {
+    const esc: SubtaskState = { id: "s0", key: "api", stage: "escalated", stepIndex: 0, loopCount: 3, spec: backend };
+    const other = sub({ id: "s3", spec: { ...backend, key: "other" }, stepIndex: 1 });
+    const t = transition(bs([esc, other, pending2]), { type: "verification", subtaskId: "s3", passed: true, output: "ok" }, p);
+    expect(t).toEqual({ ...empty, subtaskPatches: [{ id: "s3", patch: { stage: "done" } }] });
+  });
+
+  describe("stale events → error", () => {
+    const cases: [string, TaskState, EngineEvent][] = [
+      ["no subtaskId", bs([sub({ spec: backend })]), finished({ role: "dev-backend", mode: "work", input: {} }, res())],
+      ["unknown subtask", bs([sub({ spec: backend })]), finished(dev("nope"), res())],
+      ["subtask done", bs([sub({ spec: backend, stage: "done" })]), finished(dev(), res())],
+      ["subtask pending", bs([sub({ spec: backend, stage: "pending" })]), finished(dev(), res())],
+      ["wrong step", bs([sub({ spec: backend, stepIndex: 1 })]), finished(dev(), res())],
+      ["wrong mode", bs([sub({ spec: backend })]), finished({ ...dev(), mode: "final" }, res())],
+      ["stale question", bs([sub({ spec: backend, stepIndex: 1 })]),
+        finished(dev(), res({ status: "question", question: { to: "architect", text: "?" } }))],
+      ["stale blocked", bs([sub({ spec: backend, stage: "done" })]), finished(dev(), res({ status: "blocked" }))],
+      ["stale unparseable", bs([sub({ spec: backend, stage: "done" })]),
+        { type: "job_unparseable", job: { ...dev(), id: "j" }, attempt: 1 }],
+      ["verification no subtaskId", bs([sub({ spec: backend, stepIndex: 1 })]), { type: "verification", passed: true, output: "" }],
+      ["verification at non-verify step", bs([sub({ spec: backend })]),
+        { type: "verification", subtaskId: "s1", passed: true, output: "" }],
+      ["verification for done subtask", bs([sub({ spec: backend, stepIndex: 1, stage: "done" })]),
+        { type: "verification", subtaskId: "s1", passed: true, output: "" }],
+    ];
+    it.each(cases)("%s", (_name, s, e) => {
+      const t = transition(s, e, p);
+      expect(t.jobs).toEqual([]);
+      expect(t.subtaskPatches).toEqual([]);
+      expect(t.stage).toBeUndefined();
+      expect(t.error).toBeTruthy();
+    });
+  });
+
+  it("agent question inside building → answer job; askingJob keeps subtaskId", () => {
+    const t = transition(bs([sub({ spec: backend })]),
+      finished(dev(), res({ status: "question", question: { to: "architect", text: "Which table?" } })), p);
+    expect(t).toEqual({ ...empty, agentQuestionsThisStep: 1,
+      jobs: [{ role: "architect", mode: "answer", subtaskId: "s1",
+        input: { question: "Which table?", fromRole: "dev-backend", askingJob: dev() } }],
+      messages: [{ kind: "question", from: "dev-backend", to: "architect", body: "Which table?" }] });
+  });
+  it("answer done → re-issues the subtask job", () => {
+    const t = transition(bs([sub({ spec: backend })], { agentQuestionsThisStep: 1 }),
+      finished({ role: "architect", mode: "answer", subtaskId: "s1",
+        input: { question: "q", fromRole: "dev-backend", askingJob: dev() } }, res({ summary: "users" })), p);
+    expect(t.jobs).toEqual([dev("s1", { answer: "users" })]);
+  });
+  it("owner_answered on a loop-capped subtask → back in_progress, loop count reset, dev resumes", () => {
+    const resumeJob = dev("s1", { findings });
+    const t = transition(bs([sub({ spec: sec, stage: "escalated", stepIndex: 1, loopCount: 3 })],
+      { openDecision: true, openDecisionKind: "escalation" }),
+      { type: "owner_answered", decisionId: "d", answer: "skip the token check", resumeJob }, p);
+    expect(t).toEqual({ ...empty,
+      subtaskPatches: [{ id: "s1", patch: { stage: "in_progress", stepIndex: 0, loopCount: 0 } }],
+      jobs: [dev("s1", { findings, ownerAnswer: "skip the token check" })] });
+  });
+  it("owner_answered for an in-progress subtask → plain resume", () => {
+    const t = transition(bs([sub({ spec: backend })], { openDecision: true, openDecisionKind: "escalation" }),
+      { type: "owner_answered", decisionId: "d", answer: "a", resumeJob: dev() }, p);
+    expect(t).toEqual({ ...empty, jobs: [dev("s1", { ownerAnswer: "a" })] });
   });
 });
