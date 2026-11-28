@@ -540,3 +540,59 @@ describe("building: per-subtask review loop", () => {
     expect(t).toEqual({ ...empty, jobs: [dev("s1", { ownerAnswer: "a" })] });
   });
 });
+
+describe("R9: replan appends subtasks", () => {
+  const replanJob: JobSpec = { role: "architect", mode: "replan", input: { notes: "n" } };
+  const doneApi: SubtaskState = { id: "s1", key: "api", stage: "done", stepIndex: 1, loopCount: 0, spec: backend };
+  const extra: SubtaskSpec = { key: "extra", title: "Extra", description: "d", acceptance: ["a"],
+    area: "backend", tags: [], dependsOn: ["api"] };
+
+  it("replan with a colliding key → rejected", () => {
+    const t = transition(st({ stage: "planning", subtasks: [doneApi] }),
+      finished(replanJob, res({ data: { subtasks: [backend] } })), p);
+    expect(t).toEqual({ ...empty, jobs: [{ role: "architect", mode: "replan",
+      input: { notes: "n", rejection: "duplicate key api (already exists)" } }] });
+  });
+  it("second colliding replan → escalation", () => {
+    const again: JobSpec = { ...replanJob, input: { notes: "n", rejection: "x" } };
+    const t = transition(st({ stage: "planning", subtasks: [doneApi] }),
+      finished(again, res({ data: { subtasks: [backend] } })), p);
+    expect(t.jobs).toEqual([{ role: "coordinator", mode: "summarize_blocker", input: {
+      blockedJob: { role: "architect", mode: "replan", input: { notes: "n", rejection: "duplicate key api (already exists)" } },
+      reason: "architect output rejected twice: duplicate key api (already exists)", fromRole: "architect" } }]);
+  });
+  it("replan whose new subtask depends on an existing done subtask starts it immediately", () => {
+    const t = transition(st({ stage: "planning", subtasks: [doneApi] }),
+      finished(replanJob, res({ data: { subtasks: [extra] } })), p);
+    expect(t).toEqual({ ...empty, stage: "building", newSubtasks: [extra],
+      subtaskPatches: [{ id: newSubtaskRef("extra"), patch: { stage: "in_progress", stepIndex: 0 } }],
+      jobs: [{ role: "dev-backend", mode: "work", subtaskId: newSubtaskRef("extra"), input: {} }] });
+  });
+  it("replan with an existing not-done subtask runs it in order (existing first)", () => {
+    const pendingOld: SubtaskState = { id: "s2", key: "old", stage: "pending", stepIndex: 0, loopCount: 0,
+      spec: { ...backend, key: "old", title: "Old" } };
+    const t = transition(st({ stage: "planning", subtasks: [doneApi, pendingOld] }),
+      finished(replanJob, res({ data: { subtasks: [extra] } })), p);
+    expect(t).toEqual({ ...empty, stage: "building", newSubtasks: [extra],
+      subtaskPatches: [{ id: "s2", patch: { stage: "in_progress", stepIndex: 0 } }],
+      jobs: [{ role: "dev-backend", mode: "work", subtaskId: "s2", input: {} }] });
+    // After the old one passes verification, the new one starts; final_review only after both.
+    const building = st({ stage: "building", subtasks: [doneApi,
+      { ...pendingOld, stage: "in_progress", stepIndex: 1 },
+      { id: "s3", key: "extra", stage: "pending", stepIndex: 0, loopCount: 0, spec: extra }] });
+    expect(transition(building, { type: "verification", subtaskId: "s2", passed: true, output: "ok" }, p)).toEqual({
+      ...empty,
+      subtaskPatches: [{ id: "s2", patch: { stage: "done" } }, { id: "s3", patch: { stage: "in_progress", stepIndex: 0 } }],
+      jobs: [{ role: "dev-backend", mode: "work", subtaskId: "s3", input: {} }] });
+  });
+  it("uiux → building re-validates the persisted graph and escalates if invalid", () => {
+    const a: SubtaskState = { id: "s1", key: "api", stage: "pending", stepIndex: 0, loopCount: 0,
+      spec: { ...backend, dependsOn: ["screen"] } };
+    const b: SubtaskState = { id: "s2", key: "screen", stage: "pending", stepIndex: 0, loopCount: 0, spec: ui };
+    const t = transition(st({ stage: "planning", subtasks: [a, b] }),
+      finished({ role: "uiux", mode: "work", input: {} }, res()), p);
+    expect(t).toEqual({ ...empty, jobs: [{ role: "coordinator", mode: "summarize_blocker", input: {
+      blockedJob: { role: "architect", mode: "replan", input: { rejection: "dependency cycle: api -> screen -> api" } },
+      reason: "persisted subtask graph is invalid: dependency cycle: api -> screen -> api", fromRole: "architect" } }] });
+  });
+});

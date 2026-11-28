@@ -36,6 +36,12 @@ describe("validateSubtasks", () => {
 
     expect(validateSubtasks([])).toEqual({ ok: false, reason: "no subtasks" });
   });
+  it("existing keys: collisions rejected, dependencies on them accepted", () => {
+    expect(validateSubtasks([sp("a")], ["a"])).toEqual({ ok: false, reason: "duplicate key a (already exists)" });
+    expect(validateSubtasks([sp("b", { dependsOn: ["a"] })], ["a"])).toEqual({ ok: true });
+    expect(validateSubtasks([sp("b", { dependsOn: ["z"] })], ["a"]))
+      .toEqual({ ok: false, reason: "unknown dependency z in subtask b" });
+  });
   it("names the cycle path", () => {
     const r = validateSubtasks([sp("a", { dependsOn: ["b"] }), sp("b", { dependsOn: ["a"] })]);
     expect(r).toEqual({ ok: false, reason: "dependency cycle: a -> b -> a" });

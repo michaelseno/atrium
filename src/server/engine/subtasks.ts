@@ -8,17 +8,23 @@ import type { SubtaskState } from "./machine";
 
 export type SubtaskValidation = { ok: true } | { ok: false; reason: string };
 
-/** Reject empty lists, duplicate keys, unknown dependencies and dependency cycles. */
-export function validateSubtasks(specs: SubtaskSpec[]): SubtaskValidation {
+/**
+ * Reject empty lists, duplicate keys, unknown dependencies and dependency cycles.
+ * `existingKeys` are subtasks already persisted on the task (a replan appends): new keys
+ * must not collide with them, and new subtasks may depend on them.
+ */
+export function validateSubtasks(specs: SubtaskSpec[], existingKeys: string[] = []): SubtaskValidation {
   if (specs.length === 0) return { ok: false, reason: "no subtasks" };
+  const existing = new Set(existingKeys);
   const byKey = new Map<string, SubtaskSpec>();
   for (const s of specs) {
+    if (existing.has(s.key)) return { ok: false, reason: `duplicate key ${s.key} (already exists)` };
     if (byKey.has(s.key)) return { ok: false, reason: `duplicate key ${s.key}` };
     byKey.set(s.key, s);
   }
   for (const s of specs) {
     for (const d of s.dependsOn) {
-      if (!byKey.has(d)) return { ok: false, reason: `unknown dependency ${d} in subtask ${s.key}` };
+      if (!byKey.has(d) && !existing.has(d)) return { ok: false, reason: `unknown dependency ${d} in subtask ${s.key}` };
     }
   }
   // DFS with an explicit path so the reason names the cycle.
@@ -31,6 +37,7 @@ export function validateSubtasks(specs: SubtaskSpec[]): SubtaskValidation {
     state.set(key, "visiting");
     path.push(key);
     for (const d of byKey.get(key)!.dependsOn) {
+      if (!byKey.has(d)) continue; // an existing subtask: cannot be part of a new cycle
       const c = visit(d);
       if (c) return c;
     }

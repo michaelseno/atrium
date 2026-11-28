@@ -114,12 +114,14 @@ function stepJob(s: Step, input: Record<string, unknown> = {}, mode?: JobMode): 
  * Extract the architect's subtasks, or a rejection reason: a shape check, then full
  * DAG validation (empty list, duplicate keys, unknown dependencies, cycles).
  */
-function architectSubtasks(result: AgentResult): { ok: true; subtasks: SubtaskSpec[] } | { ok: false; reason: string } {
+function architectSubtasks(
+  result: AgentResult, existingKeys: string[],
+): { ok: true; subtasks: SubtaskSpec[] } | { ok: false; reason: string } {
   const d = result.data as { subtasks?: unknown } | undefined;
   if (d?.subtasks === undefined) return { ok: false, reason: "architect output has no data.subtasks" };
   if (!Array.isArray(d.subtasks)) return { ok: false, reason: "architect data.subtasks is not an array" };
   const subtasks = d.subtasks as SubtaskSpec[];
-  const v = validateSubtasks(subtasks);
+  const v = validateSubtasks(subtasks, existingKeys);
   return v.ok ? { ok: true, subtasks } : v;
 }
 
@@ -150,6 +152,11 @@ export function enterStage(
   const def = stageDef(p, stage);
   if (!def) return fail(`pipeline ${p.id} has no stage ${stage}`);
   if (def.subtasks) {
+    if (!opts.newSubtasks?.length && state.subtasks.length > 0) {
+      // Defensive (uiux -> building): re-check the persisted graph; escalate, staying in this stage.
+      const v = validateSubtasks(state.subtasks.map((s) => s.spec));
+      if (!v.ok) return invalidPersistedGraph(v.reason, p);
+    }
     const b = enterBuilding(state, opts.newSubtasks ?? [], p);
     return b.error ? fail(b.error) : merge(t, b);
   }
@@ -181,15 +188,27 @@ function completeStepsOf(state: TaskState, def: TaskStageDef, p: PipelineDef, ne
  * With `newSubtasks` (architect output in this same Transition, not yet persisted) the
  * subtasks are addressed by `newSubtaskRef(key)` in `subtaskPatches[].id` and
  * `jobs[].subtaskId`; the engine (T11) swaps in the real ids after inserting them.
- * With no `newSubtasks` (uiux ran after the architect) the persisted `state.subtasks`
- * are used. The graph was already validated when the architect's output was accepted.
+ * New subtasks are appended to the persisted `state.subtasks` (replan appends; with no
+ * `newSubtasks`, e.g. uiux ran after the architect, only the persisted ones are used).
+ * New subtasks were validated against the existing keys when the architect's output was accepted.
  */
 export function enterBuilding(state: TaskState, newSubtasks: SubtaskSpec[], p: PipelineDef): Partial<Transition> {
-  const subtasks: SubtaskState[] = newSubtasks.length > 0
-    ? newSubtasks.map((s) => ({ id: newSubtaskRef(s.key), key: s.key, stage: "pending", stepIndex: 0, loopCount: 0, spec: s }))
-    : state.subtasks;
+  // A replan APPENDS (R9): existing subtasks keep their stage; the next ready one is
+  // chosen over existing + new, in that order.
+  const subtasks: SubtaskState[] = [
+    ...state.subtasks,
+    ...newSubtasks.map((s): SubtaskState => (
+      { id: newSubtaskRef(s.key), key: s.key, stage: "pending", stepIndex: 0, loopCount: 0, spec: s })),
+  ];
   if (subtasks.length === 0) return { error: "building has no subtasks" };
   return startNextSubtask({ ...state, subtasks }, p);
+}
+
+/** The persisted subtask graph is invalid: escalate with an architect replan as the job to resume. */
+function invalidPersistedGraph(reason: string, p: PipelineDef): Transition {
+  const planning = p.task.find((s) => s.produces === "subtasks");
+  const role = (planning && stageSteps(planning)[0]?.role as Role) ?? "architect";
+  return escalate(mkJob(role, "replan", { rejection: reason }), `persisted subtask graph is invalid: ${reason}`, p);
 }
 
 /** Start the next ready subtask; when every subtask is done, move on to the next stage. */
@@ -436,7 +455,7 @@ function onJobFinished(state: TaskState, ev: Extract<EngineEvent, { type: "job_f
   const reset: Partial<Transition> = state.agentQuestionsThisStep > 0 ? { agentQuestionsThisStep: 0 } : {};
   let produced: SubtaskSpec[] | undefined;
   if (def.produces === "subtasks" && idx === 0) {
-    const out = architectSubtasks(result);
+    const out = architectSubtasks(result, state.subtasks.map((s) => s.key));
     if (!out.ok) return rejectArchitect(state, job, out.reason, p);
     produced = out.subtasks;
   }
