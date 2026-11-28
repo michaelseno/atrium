@@ -67,7 +67,8 @@ export async function openPullRequest(
   if (status.code !== 0 || status.stdout.trim() !== "") throw new ReleaseError("worktree has uncommitted changes; refusing to release");
 
   // Plain push of exactly this branch; never force.
-  const push = await git(fresh.worktree_path, ["push", "-u", "origin", branch]);
+  // Credentials need the owner env; hooks stay off (git() always disables them, R10).
+  const push = await git(fresh.worktree_path, ["push", "-u", "origin", branch], { env: "inherit" });
   if (push.code !== 0) throw new ReleaseError(`git push failed: ${push.stderr.trim() || push.stdout.trim()}`);
 
   const existing = await gh(["pr", "list", "-R", ghRepo, "--head", branch, "--state", "open", "--json", "url"]);

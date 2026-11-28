@@ -117,7 +117,7 @@ export async function createTaskWorktree(
 
   // fetch only updates remote-tracking refs; it never touches the owner's checkout. Failure (no remote/offline) is non-fatal.
   const hasRemote = (await git(repo, ["remote", "get-url", "origin"])).code === 0;
-  if (hasRemote) await git(repo, ["fetch", "--quiet", "origin", def]);
+  if (hasRemote) await git(repo, ["fetch", "--quiet", "origin", def], { env: "inherit" });
   const base = (await git(repo, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${def}`])).code === 0 ? `origin/${def}` : def;
 
   fs.mkdirSync(path.dirname(wtPath), { recursive: true });
@@ -259,10 +259,11 @@ export async function runVerification(
   return { passed, output: output.slice(-OUTPUT_TAIL) };
 }
 
-export async function writeSpec(wt: string, slug: string, md: string): Promise<string> {
+/** `date` (default: now) names the file; the engine passes its clock so a retried write targets the same path. */
+export async function writeSpec(wt: string, slug: string, md: string, date: Date = new Date()): Promise<string> {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(slug)) throw new Error(`invalid spec slug: ${slug}`);
-  const date = new Date().toISOString().slice(0, 10);
-  const rel = `docs/product/${date}-${slug}-spec.md`;
+  const day = date.toISOString().slice(0, 10);
+  const rel = `docs/product/${day}-${slug}-spec.md`;
   fs.mkdirSync(path.join(wt, "docs/product"), { recursive: true });
   fs.writeFileSync(path.join(wt, rel), md);
   await mustGit(wt, ["add", "--", rel]);

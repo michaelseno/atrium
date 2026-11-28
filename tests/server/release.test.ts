@@ -129,6 +129,27 @@ describe("openPullRequest", () => {
     expect(fs.existsSync(f.bodyFile())).toBe(false);
   });
 
+  it("push runs with hooks disabled (pre-push from .git/hooks or core.hooksPath never fires)", async () => {
+    const s = setup(); const f = fakeGh();
+    const marker = path.join(tmp, `marker${n++}`);
+    const hooksDir = path.join(s.task.worktree_path!, ".husky");
+    fs.mkdirSync(hooksDir);
+    const commonHooks = g(s.task.worktree_path!, "rev-parse", "--git-common-dir").trim();
+    for (const dir of [hooksDir, path.join(path.resolve(s.task.worktree_path!, commonHooks), "hooks")]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "pre-push"), `#!/bin/sh\nenv >> "${marker}"\n`, { mode: 0o755 });
+    }
+    g(s.task.worktree_path!, "config", "core.hooksPath", ".husky");
+    // .husky is untracked in the worktree: commit it so the worktree is clean and HEAD is reviewed
+    g(s.task.worktree_path!, "add", "-A"); g(s.task.worktree_path!, "commit", "-q", "-m", "husky");
+    const head = g(s.task.worktree_path!, "rev-parse", "HEAD").trim();
+    s.repo.db.prepare("UPDATE decisions SET reviewed_sha = ? WHERE task_id = ?").run(head, s.task.id);
+    const r = await openPullRequest(s.repo, s.project, s.task, prArgs, f.gh);
+    expect(r.url).toBe(URL);
+    expect(g(s.origin, "rev-parse", `refs/heads/${s.branch}`).trim()).toBe(head);
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
   it("returns existing PR instead of duplicating", async () => {
     const s = setup(); const f = fakeGh(JSON.stringify([{ url: "https://github.com/me/app/pull/3" }]));
     const r = await openPullRequest(s.repo, s.project, s.task, prArgs, f.gh);
@@ -147,7 +168,7 @@ describe("openPullRequest", () => {
     const old = process.env.PATH; process.env.PATH = `${shimDir}:${old}`;
     try { await openPullRequest(s.repo, s.project, s.task, prArgs, f.gh); } finally { process.env.PATH = old; }
     const pushes = fs.readFileSync(log, "utf8").split("\n").filter((l) => /(^| )push( |$)/.test(l));
-    expect(pushes).toEqual([`push -u origin ${s.branch}`]);
+    expect(pushes).toEqual([`-c core.hooksPath=/dev/null push -u origin ${s.branch}`]);
     for (const l of pushes) expect(l).not.toMatch(/--force|--force-with-lease| -f\b/);
   });
 
