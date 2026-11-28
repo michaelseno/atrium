@@ -41,7 +41,8 @@ function setup(opts: Opts = {}) {
   const t = repo.insertTask({ projectId: pr.id, title: "T", idea: "i", pipelineId: "p", pipelineVersion: 1 });
   repo.updateTask(t.id, { stage: (opts.stage ?? "releasing") as never, branch, worktreePath: wt });
   if (!opts.noDecision) {
-    const d = repo.insertDecision({ taskId: t.id, kind: "final_approval", card: { title: "x", context: "", options: [], recommendation: "" } });
+    const d = repo.insertDecision({ taskId: t.id, kind: "final_approval", card: { title: "x", context: "", options: [], recommendation: "" },
+      reviewedSha: g(wt, "rev-parse", "HEAD").trim() });
     repo.updateDecision(d.id, { status: "answered", answer: "approve" in opts ? opts.approve : { approved: true }, answeredAt: "now" });
   }
   return { repo, project: toProject(repo.getProject(pr.id)!), task: repo.getTask(t.id)!, origin, branch };
@@ -72,6 +73,39 @@ describe("openPullRequest", () => {
       expect(f.calls).toHaveLength(0);
       expect(execFileSync("git", ["branch", "--list"], { cwd: s.origin, encoding: "utf8" })).not.toContain("atrium");
     }
+  });
+
+  it("refuses when HEAD moved after review", async () => {
+    const s = setup(); const f = fakeGh();
+    fs.writeFileSync(path.join(s.task.worktree_path!, "late.txt"), "x\n");
+    g(s.task.worktree_path!, "add", "-A"); g(s.task.worktree_path!, "commit", "-q", "-m", "late");
+    await expect(openPullRequest(s.repo, s.project, s.task, prArgs, f.gh)).rejects.toThrow(/reviewed commit/);
+    expect(f.calls).toHaveLength(0);
+    expect(execFileSync("git", ["branch", "--list"], { cwd: s.origin, encoding: "utf8" })).not.toContain("atrium");
+  });
+
+  it("refuses a dirty worktree", async () => {
+    const s = setup(); const f = fakeGh();
+    fs.writeFileSync(path.join(s.task.worktree_path!, "b.txt"), "changed\n");
+    await expect(openPullRequest(s.repo, s.project, s.task, prArgs, f.gh)).rejects.toThrow(/uncommitted/);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("refuses an approval without reviewed_sha, an invalidated one, or one superseded by a newer card", async () => {
+    const card = { title: "x", context: "", options: [], recommendation: "" };
+    const a = setup({ noDecision: true });
+    const d = a.repo.insertDecision({ taskId: a.task.id, kind: "final_approval", card });
+    a.repo.updateDecision(d.id, { status: "answered", answer: { approved: true }, answeredAt: "now" });
+    await expect(openPullRequest(a.repo, a.project, a.task, prArgs, fakeGh().gh)).rejects.toThrow(/approv/i);
+
+    const b = setup();
+    const old = b.repo.listDecisions({ taskId: b.task.id })[0]!;
+    b.repo.updateDecision(old.id, { status: "invalidated" });
+    await expect(openPullRequest(b.repo, b.project, b.task, prArgs, fakeGh().gh)).rejects.toThrow(/approv/i);
+
+    const c = setup(); // approved earlier, then a newer card (after a send-back) is still open
+    c.repo.insertDecision({ taskId: c.task.id, kind: "final_approval", card, reviewedSha: old.reviewed_sha });
+    await expect(openPullRequest(c.repo, c.project, c.task, prArgs, fakeGh().gh)).rejects.toThrow(/approv/i);
   });
 
   it("refuses an unanswered decision", async () => {

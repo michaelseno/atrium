@@ -94,6 +94,11 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
     const wt = requireWorktree(task);
     let r: { passed: boolean; output: string };
     try { r = await ctx.verify(wt, project.settings); } catch (e) { r = { passed: false, output: `verification error: ${(e as Error).message}` }; }
+    if (!fx.verify.subtaskId) {
+      // Final verification: bind the owner's approval to exactly this commit (amendment 4).
+      const head = r.passed ? (await git(wt, ["rev-parse", "HEAD"])).stdout.trim() || null : null;
+      repo.updateTask(taskId, { verifiedSha: head });
+    }
     bus.append(taskId, "verification", { subtaskId: fx.verify.subtaskId ?? null, passed: r.passed });
     const event: EngineEvent = { type: "verification", passed: r.passed, output: r.output };
     if (fx.verify.subtaskId) event.subtaskId = fx.verify.subtaskId;

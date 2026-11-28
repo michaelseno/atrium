@@ -172,7 +172,8 @@ export function applyEffects(t: Transition, ctx: EffectsCtx & ApplyInput): Pendi
     } else {
       const d = t.decision;
       const resumeJob = d.resumeJob ? { ...d.resumeJob, ...(d.resumeJob.subtaskId ? { subtaskId: resolve(d.resumeJob.subtaskId) } : {}) } : null;
-      const row = repo.insertDecision({ taskId, subtaskId: resolve(d.subtaskId) ?? null, kind: d.kind, card: d.card, resumeJob });
+      const reviewedSha = d.kind === "final_approval" ? repo.getTask(taskId)?.verified_sha ?? null : null;
+      const row = repo.insertDecision({ taskId, subtaskId: resolve(d.subtaskId) ?? null, kind: d.kind, card: d.card, resumeJob, reviewedSha });
       bus.append(taskId, "decision_opened", { decisionId: row.id, kind: d.kind });
     }
   }
@@ -222,7 +223,16 @@ function closeDecision(ctx: EffectsCtx & ApplyInput): void {
   else if (event.type === "owner_sent_back") { target = open.find((d) => d.kind === "final_approval")?.id; answer = { approved: false, notes: event.notes }; }
   else return;
   if (!target) return;
-  repo.updateDecision(target, { status: "answered", answer, answeredAt: at });
+  if (event.type === "owner_sent_back") {
+    // A send-back invalidates this decision and any earlier approval: none can be reused (amendment 4).
+    repo.updateDecision(target, { status: "invalidated", answer, answeredAt: at });
+    for (const d of repo.listDecisions({ taskId: task.id, status: "answered" })) {
+      if (d.kind === "final_approval") repo.updateDecision(d.id, { status: "invalidated" });
+    }
+    repo.updateTask(task.id, { verifiedSha: null });
+  } else {
+    repo.updateDecision(target, { status: "answered", answer, answeredAt: at });
+  }
   const body = event.type === "owner_answered" ? event.answer : event.type === "owner_sent_back" ? `Sent back: ${event.notes}` : "Approved";
   repo.insertMessage({ taskId: task.id, kind: "owner_answer", fromRole: "owner", body });
   bus.append(task.id, "decision_answered", { decisionId: target, event: event.type });

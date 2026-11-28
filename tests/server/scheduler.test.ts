@@ -141,6 +141,7 @@ describe("Engine", () => {
     expect(decisions).toHaveLength(1);
     expect(decisions[0]!).toMatchObject({ kind: "final_approval", status: "open" });
     expect(JSON.parse(decisions[0]!.card_json)).toEqual({ summaryMarkdown: "## Ready" });
+    expect(decisions[0]!.reviewed_sha).toBe(g(t.worktree_path!, "rev-parse", "HEAD").trim());
 
     // roles ran in pipeline order
     expect(runner.calls.map((c) => `${c.role}/${c.mode}`)).toEqual([
@@ -298,6 +299,54 @@ describe("Engine", () => {
     expect(repo.getTask(task.id)!.worktree_path).toBeTruthy();
     await engine.runUntilIdle();
     expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+  }, 60_000);
+
+  async function toApproval(script: Script, title: string) {
+    const ctx = setup(script);
+    const { project } = mkProject(ctx.repo);
+    const task = await ctx.engine.createTask({ projectId: project.id, title, idea: "i" });
+    await ctx.engine.runUntilIdle();
+    await ctx.engine.lock(task.id);
+    await ctx.engine.runUntilIdle();
+    expect(ctx.repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+    return { ...ctx, task, wt: ctx.repo.getTask(task.id)!.worktree_path! };
+  }
+
+  it("approval is bound to the reviewed HEAD: a later commit makes the PR step refuse and escalate", async () => {
+    const { repo, engine, task, wt } = await toApproval(happy({}, [S1]), "Bound");
+    await engine.approve(task.id);
+    fs.writeFileSync(path.join(wt, "sneaky.txt"), "x\n");
+    g(wt, "add", "-A"); g(wt, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "after review");
+    await engine.runUntilIdle();
+    expect(repo.getTask(task.id)!.stage).toBe("releasing");
+    const open = repo.listDecisions({ taskId: task.id, status: "open" });
+    expect(open).toHaveLength(1);
+    expect(JSON.parse(open[0]!.card_json)).toMatchObject({ title: "Pull request could not be opened" });
+    expect(JSON.parse(open[0]!.card_json).context).toMatch(/reviewed commit/);
+    expect(types(repo, task.id).some((e) => e.type === "pr_failed")).toBe(true);
+  }, 60_000);
+
+  it("send-back invalidates the approval decision; the next approval binds to the new HEAD", async () => {
+    const S3 = { ...S1, key: "s3", title: "Fix" };
+    const { repo, engine, task, wt } = await toApproval(happy({
+      "architect/replan": () => done({ subtasks: [S3], designMarkdown: "# Design v2" }),
+    }, [S1]), "Sent back");
+    const first = repo.listDecisions({ taskId: task.id })[0]!;
+    const firstSha = first.reviewed_sha;
+    expect((await engine.sendBack(task.id, "handle errors")).ok).toBe(true);
+    expect(repo.getDecision(first.id)!.status).toBe("invalidated");
+    expect(repo.getTask(task.id)!.verified_sha).toBeNull();
+    await engine.runUntilIdle();
+    expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+    const finals = repo.listDecisions({ taskId: task.id }).filter((d) => d.kind === "final_approval");
+    expect(finals).toHaveLength(2);
+    expect(finals[1]!.status).toBe("open");
+    expect(finals[1]!.reviewed_sha).toBe(g(wt, "rev-parse", "HEAD").trim());
+    expect(finals[1]!.reviewed_sha).not.toBe(firstSha);
+    await engine.approve(task.id);
+    expect(repo.getDecision(first.id)!.status).toBe("invalidated"); // the old one is never reused
+    await engine.runUntilIdle();
+    expect(repo.getTask(task.id)!.stage).toBe("pr_opened");
   }, 60_000);
 
   it("escalation flow", async () => {

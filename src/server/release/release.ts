@@ -19,17 +19,20 @@ export class ReleaseError extends Error {
 
 /**
  * Approval contract (written by the engine when the owner answers the `final_approval` card):
- *   decisions row: kind = 'final_approval', status = 'answered', answer_json = {"approved": true}
- * Anything else (false, missing key, non-boolean, non-object, unparseable) is NOT approval.
+ *   the task's LATEST final_approval decision: status = 'answered', answer_json = {"approved": true},
+ *   reviewed_sha = the HEAD that passed final verification.
+ * Anything else (false, missing key, non-boolean, unparseable, invalidated by a send-back, an older
+ * approval superseded by a newer card, no reviewed_sha) is NOT approval. Returns the reviewed sha.
  */
-function isApproved(repo: Repo, taskId: string): boolean {
-  return repo.listDecisions({ taskId, status: "answered" }).some((d) => {
-    if (d.kind !== "final_approval" || !d.answer_json) return false;
-    try {
-      const a = JSON.parse(d.answer_json) as unknown;
-      return typeof a === "object" && a !== null && (a as { approved?: unknown }).approved === true;
-    } catch { return false; }
-  });
+function approvedSha(repo: Repo, taskId: string): string | null {
+  const finals = repo.listDecisions({ taskId }).filter((d) => d.kind === "final_approval");
+  const d = finals[finals.length - 1];
+  if (!d || d.status !== "answered" || !d.answer_json || !d.reviewed_sha) return null;
+  try {
+    const a = JSON.parse(d.answer_json) as unknown;
+    const ok = typeof a === "object" && a !== null && (a as { approved?: unknown }).approved === true;
+    return ok ? d.reviewed_sha : null;
+  } catch { return null; }
 }
 
 /**
@@ -42,7 +45,8 @@ export async function openPullRequest(
 ): Promise<{ url: string }> {
   const fresh = repo.getTask(task.id);
   if (!fresh || fresh.stage !== "releasing") throw new ReleaseError(`task stage must be 'releasing' (got '${fresh?.stage}')`);
-  if (!isApproved(repo, task.id)) throw new ReleaseError("no approved final_approval decision for task");
+  const reviewedSha = approvedSha(repo, task.id);
+  if (!reviewedSha) throw new ReleaseError("no approved final_approval decision (with reviewed_sha) for task");
   if (fresh.project_id !== project.id) throw new ReleaseError("task does not belong to the given project");
   if (!project.github_repo) throw new ReleaseError("project has no GitHub remote (github_repo is null)");
   if (!REPO_RE.test(project.github_repo)) throw new ReleaseError(`invalid github_repo: ${project.github_repo}`);
@@ -53,6 +57,14 @@ export async function openPullRequest(
   const base = project.settings.defaultBranch;
   if (typeof base !== "string" || !BASE_RE.test(base) || base.includes("..")) throw new ReleaseError(`invalid default branch: ${base}`);
   if (typeof pr.prTitle !== "string" || !pr.prTitle.trim() || /[\r\n]/.test(pr.prTitle)) throw new ReleaseError("PR title must be a non-empty single line");
+
+  // The approval covers exactly the reviewed commit: refuse if HEAD moved or the worktree is dirty.
+  const head = await git(fresh.worktree_path, ["rev-parse", "HEAD"]);
+  if (head.code !== 0 || head.stdout.trim() !== reviewedSha) {
+    throw new ReleaseError(`HEAD ${head.stdout.trim() || "?"} is not the reviewed commit ${reviewedSha}; approval does not cover it`);
+  }
+  const status = await git(fresh.worktree_path, ["status", "--porcelain"]);
+  if (status.code !== 0 || status.stdout.trim() !== "") throw new ReleaseError("worktree has uncommitted changes; refusing to release");
 
   // Plain push of exactly this branch; never force.
   const push = await git(fresh.worktree_path, ["push", "-u", "origin", branch]);
