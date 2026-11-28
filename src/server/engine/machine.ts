@@ -2,13 +2,14 @@
  * Pure task-level state machine. No I/O: given task state + event + pipeline, it
  * returns a Transition that the effects layer (Task 11) applies.
  *
- * Scope: task-level stages. The per-subtask loop inside `building` lives behind the
- * `enterBuilding` / `buildingTransition` seams below (Task 6).
+ * Scope: task-level stages, plus the per-subtask review loop inside `building`
+ * (`enterBuilding` / `buildingTransition`; graph helpers in ./subtasks).
  */
 import type {
   AgentResult, DecisionCard, JobMode, JobSpec, Role, SubtaskSpec, SubtaskStage, TaskStage,
 } from "../domain/types";
 import type { PipelineDef, Step, TaskStageDef } from "../pipelines/schema";
+import { applicableSteps, newSubtaskRef, nextReadySubtask, validateSubtasks } from "./subtasks";
 
 export interface SubtaskState {
   id: string; key: string; stage: SubtaskStage; stepIndex: number; loopCount: number; spec: SubtaskSpec;
@@ -110,23 +111,30 @@ function stepJob(s: Step, input: Record<string, unknown> = {}, mode?: JobMode): 
 }
 
 /**
- * Extract the architect's subtasks, or a rejection reason. Minimal shape check only;
- * Task 6 adds full DAG validation (validateSubtasks) here.
+ * Extract the architect's subtasks, or a rejection reason: a shape check, then full
+ * DAG validation (empty list, duplicate keys, unknown dependencies, cycles).
  */
-function architectSubtasks(result: AgentResult): { ok: true; subtasks: SubtaskSpec[] } | { ok: false; reason: string } {
+function architectSubtasks(
+  result: AgentResult, existingKeys: string[],
+): { ok: true; subtasks: SubtaskSpec[] } | { ok: false; reason: string } {
   const d = result.data as { subtasks?: unknown } | undefined;
   if (d?.subtasks === undefined) return { ok: false, reason: "architect output has no data.subtasks" };
   if (!Array.isArray(d.subtasks)) return { ok: false, reason: "architect data.subtasks is not an array" };
-  if (d.subtasks.length === 0) return { ok: false, reason: "architect produced no subtasks" };
-  return { ok: true, subtasks: d.subtasks as SubtaskSpec[] };
+  const subtasks = d.subtasks as SubtaskSpec[];
+  const v = validateSubtasks(subtasks, existingKeys);
+  return v.ok ? { ok: true, subtasks } : v;
 }
 
 /**
- * Re-issue the architect job with `input.rejection`. Task 6 extends this with the
- * second-failure escalation.
+ * Re-issue the architect job with `input.rejection`. If the job already carried a
+ * rejection (its previous output was rejected too), escalate instead of re-asking.
  */
-export function rejectArchitect(_state: TaskState, job: JobSpec, reason: string): Transition {
-  return merge(none(), { jobs: [{ ...spec(job), input: { ...job.input, rejection: reason } }] });
+export function rejectArchitect(_state: TaskState, job: JobSpec, reason: string, p: PipelineDef): Transition {
+  const reissue: JobSpec = { ...spec(job), input: { ...job.input, rejection: reason } };
+  if (job.input.rejection !== undefined) {
+    return escalate(reissue, `architect output rejected twice: ${reason}`, p);
+  }
+  return merge(none(), { jobs: [reissue] });
 }
 
 // ---------------------------------------------------------------- stage entry
@@ -143,7 +151,15 @@ export function enterStage(
   if (stage === "pr_opened") return t;
   const def = stageDef(p, stage);
   if (!def) return fail(`pipeline ${p.id} has no stage ${stage}`);
-  if (def.subtasks) return merge(t, enterBuilding(state, opts.newSubtasks ?? [], p));
+  if (def.subtasks) {
+    if (!opts.newSubtasks?.length && state.subtasks.length > 0) {
+      // Defensive (uiux -> building): re-check the persisted graph; escalate, staying in this stage.
+      const v = validateSubtasks(state.subtasks.map((s) => s.spec));
+      if (!v.ok) return invalidPersistedGraph(v.reason, p);
+    }
+    const b = enterBuilding(state, opts.newSubtasks ?? [], p);
+    return b.error ? fail(b.error) : merge(t, b);
+  }
   if (def.gate === "owner_approval") {
     const role = def.summaryRole ?? p.escalation.role;
     return merge(t, { jobs: [mkJob(role, "release_summary")] });
@@ -164,25 +180,170 @@ function completeStepsOf(state: TaskState, def: TaskStageDef, p: PipelineDef, ne
   return enterStage(state, def.next, p, { newSubtasks });
 }
 
-// ---------------------------------------------------------------- building seams (Task 6)
+// ---------------------------------------------------------------- building (per-subtask loop)
 
 /**
- * SEAM (Task 6): entering `building`. Should validate the subtask graph and emit the
- * first ready subtask's first job. Currently emits nothing.
+ * Entering `building`: start the first ready subtask's first step.
+ *
+ * With `newSubtasks` (architect output in this same Transition, not yet persisted) the
+ * subtasks are addressed by `newSubtaskRef(key)` in `subtaskPatches[].id` and
+ * `jobs[].subtaskId`; the engine (T11) swaps in the real ids after inserting them.
+ * New subtasks are appended to the persisted `state.subtasks` (replan appends; with no
+ * `newSubtasks`, e.g. uiux ran after the architect, only the persisted ones are used).
+ * New subtasks were validated against the existing keys when the architect's output was accepted.
  */
-// NOTE (Task 6): when uiux ran after the architect, `newSubtasks` is [] here — read the
-// architect's subtasks from `state.subtasks` (persisted from the earlier newSubtasks).
-export function enterBuilding(_state: TaskState, _newSubtasks: SubtaskSpec[], _p: PipelineDef): Partial<Transition> {
-  return {};
+export function enterBuilding(state: TaskState, newSubtasks: SubtaskSpec[], p: PipelineDef): Partial<Transition> {
+  // A replan APPENDS (R9): existing subtasks keep their stage; the next ready one is
+  // chosen over existing + new, in that order.
+  const subtasks: SubtaskState[] = [
+    ...state.subtasks,
+    ...newSubtasks.map((s): SubtaskState => (
+      { id: newSubtaskRef(s.key), key: s.key, stage: "pending", stepIndex: 0, loopCount: 0, spec: s })),
+  ];
+  if (subtasks.length === 0) return { error: "building has no subtasks" };
+  return startNextSubtask({ ...state, subtasks }, p);
+}
+
+/** The persisted subtask graph is invalid: escalate with an architect replan as the job to resume. */
+function invalidPersistedGraph(reason: string, p: PipelineDef): Transition {
+  const planning = p.task.find((s) => s.produces === "subtasks");
+  const role = (planning && stageSteps(planning)[0]?.role as Role) ?? "architect";
+  return escalate(mkJob(role, "replan", { rejection: reason }), `persisted subtask graph is invalid: ${reason}`, p);
+}
+
+/** Start the next ready subtask; when every subtask is done, move on to the next stage. */
+function startNextSubtask(state: TaskState, p: PipelineDef): Transition {
+  const ready = nextReadySubtask(state.subtasks);
+  if (ready) {
+    const first = applicableSteps(ready.spec, p)[0]!;
+    return merge(none(), {
+      subtaskPatches: [{ id: ready.id, patch: { stage: "in_progress", stepIndex: 0 } }],
+      jobs: [mkJob(first.role as Role, stepMode(first), {}, ready.id)],
+    });
+  }
+  if (state.subtasks.every((s) => s.stage === "done")) {
+    const next = stageDef(p, "building")?.next;
+    if (!next) return fail("stage building has no next stage");
+    return enterStage({ ...state, stage: "building" }, next, p);
+  }
+  return none(); // the rest waits on an in-progress or escalated subtask
+}
+
+type SubtaskStep = { sub: SubtaskState; steps: Step[]; step: Step };
+
+/** The in-progress subtask `subtaskId` and its current step, or why the event is stale. */
+function currentSubtaskStep(state: TaskState, subtaskId: string | undefined, p: PipelineDef): SubtaskStep | { error: string } {
+  if (subtaskId === undefined) return { error: "building event has no subtaskId" };
+  const sub = state.subtasks.find((s) => s.id === subtaskId);
+  if (!sub) return { error: `unknown subtask ${subtaskId}` };
+  if (sub.stage !== "in_progress") return { error: `subtask ${sub.key} is ${sub.stage}; stale event ignored` };
+  const steps = applicableSteps(sub.spec, p);
+  const step = steps[sub.stepIndex];
+  if (!step) return { error: `subtask ${sub.key} has no step ${sub.stepIndex}` };
+  return { sub, steps, step };
+}
+
+/** A subtask step job must be the subtask's current step (role and mode). */
+function checkSubtaskJob(state: TaskState, job: JobSpec, p: PipelineDef): SubtaskStep | { error: string } {
+  const cur = currentSubtaskStep(state, job.subtaskId, p);
+  if ("error" in cur) return cur;
+  if (job.role !== cur.step.role || job.mode !== stepMode(cur.step)) {
+    return { error: `job ${job.role}/${job.mode} is not the current step of subtask ${cur.sub.key}; stale event ignored` };
+  }
+  return cur;
+}
+
+/** Jobs exempt from the subtask step check: coordinator escalation jobs and answer jobs. */
+function isSubtaskStepJob(job: JobSpec, p: PipelineDef): boolean {
+  if (job.mode === "answer") return false;
+  return !(job.role === p.escalation.role && (job.mode === "summarize_blocker" || job.mode === "release_summary"));
+}
+
+const resetQuestions = (state: TaskState): Partial<Transition> =>
+  state.agentQuestionsThisStep > 0 ? { agentQuestionsThisStep: 0 } : {};
+
+/** The implementation (dev) step a rework loop returns to. */
+function devStepIndex(steps: Step[]): number {
+  const i = steps.findIndex((s) => s.role.startsWith("dev-"));
+  return i < 0 ? 0 : i;
+}
+
+/** Back to the dev step with `input` (findings / verificationOutput), or escalate at the loop cap. */
+function rework(
+  state: TaskState, cur: SubtaskStep, input: Record<string, unknown>, fromRole: string, why: string, p: PipelineDef,
+): Transition {
+  const { sub, steps } = cur;
+  const loopCount = sub.loopCount + 1;
+  const di = devStepIndex(steps);
+  const devJob = mkJob(steps[di]!.role as Role, stepMode(steps[di]!), input, sub.id);
+  if (loopCount >= p.subtask.maxLoops) {
+    const reason = `review loop cap (${p.subtask.maxLoops}) reached for subtask ${sub.key}: ${why}`;
+    return merge(escalate(devJob, reason, p, { fromRole, loopCount }), {
+      ...resetQuestions(state),
+      subtaskPatches: [{ id: sub.id, patch: { stage: "escalated", loopCount } }],
+    });
+  }
+  return merge(none(), {
+    ...resetQuestions(state),
+    subtaskPatches: [{ id: sub.id, patch: { stepIndex: di, loopCount } }],
+    jobs: [devJob],
+  });
+}
+
+/** Subtask finished its last step: mark done and start the next ready one. */
+function completeSubtask(state: TaskState, sub: SubtaskState, p: PipelineDef): Transition {
+  const subtasks = state.subtasks.map((s) => (s.id === sub.id ? { ...s, stage: "done" as const } : s));
+  return merge(merge(none(), { subtaskPatches: [{ id: sub.id, patch: { stage: "done" } }] }),
+    startNextSubtask({ ...state, subtasks }, p));
 }
 
 /**
- * SEAM (Task 6): `done` / `changes_requested` results and subtask `verification`
- * events while in `building`. Questions, blocked results, unparseable output and
- * escalations are handled generically before this is called. Currently a no-op.
+ * `done` / `changes_requested` results and subtask `verification` events while in
+ * `building`. Questions, blocked results, unparseable output and escalations are
+ * handled generically before this is called (after the same stale-event check).
  */
-export function buildingTransition(_state: TaskState, _event: EngineEvent, _p: PipelineDef): Transition {
-  return none();
+export function buildingTransition(state: TaskState, event: EngineEvent, p: PipelineDef): Transition {
+  if (event.type === "verification") {
+    const cur = currentSubtaskStep(state, event.subtaskId, p);
+    if ("error" in cur) return fail(cur.error);
+    if (!cur.step.verify) return fail(`verification not expected at step ${cur.step.role} of subtask ${cur.sub.key}`);
+    if (!event.passed) {
+      return rework(state, cur, { verificationOutput: event.output }, cur.step.role, "verification failed", p);
+    }
+    return merge(merge(none(), resetQuestions(state)), completeSubtask(state, cur.sub, p));
+  }
+  if (event.type !== "job_finished") return fail(`${event.type} not handled in building`);
+
+  const { job, result } = event;
+  const cur = checkSubtaskJob(state, job, p);
+  if ("error" in cur) return fail(cur.error);
+  const { sub, steps, step } = cur;
+
+  if (result.status === "changes_requested") {
+    if (sub.stepIndex === devStepIndex(steps)) {
+      return escalate(job, `unexpected changes_requested from ${job.role}: ${result.summary}`, p);
+    }
+    return rework(state, cur, { findings: result.findings }, job.role, result.summary, p);
+  }
+
+  // status === 'done': the step is complete.
+  let t = merge(none(), resetQuestions(state));
+  if (step.commit) {
+    const message = sub.loopCount > 0
+      ? `${sub.key}: ${sub.spec.title} (rework ${sub.loopCount})`
+      : `${sub.key}: ${sub.spec.title}`;
+    t = merge(t, { commit: { subtaskId: sub.id, message } });
+  }
+  if (step.verify) return merge(t, { verify: { subtaskId: sub.id } });
+  const ni = sub.stepIndex + 1;
+  if (ni < steps.length) {
+    const next = steps[ni]!;
+    return merge(t, {
+      subtaskPatches: [{ id: sub.id, patch: { stepIndex: ni } }],
+      jobs: [mkJob(next.role as Role, stepMode(next), {}, sub.id)],
+    });
+  }
+  return merge(t, completeSubtask(state, sub, p));
 }
 
 // ---------------------------------------------------------------- escalation
@@ -233,6 +394,12 @@ function onJobFinished(state: TaskState, ev: Extract<EngineEvent, { type: "job_f
     return merge(none(), {
       decision: { kind: "final_approval", card: { summaryMarkdown: typeof md === "string" ? md : result.summary } },
     });
+  }
+
+  // Stale-event safety: a subtask step job must be its subtask's current step, whatever its status.
+  if (state.stage === "building" && isSubtaskStepJob(job, p)) {
+    const cur = checkSubtaskJob(state, job, p);
+    if ("error" in cur) return fail(cur.error);
   }
 
   if (result.status === "question") {
@@ -288,8 +455,8 @@ function onJobFinished(state: TaskState, ev: Extract<EngineEvent, { type: "job_f
   const reset: Partial<Transition> = state.agentQuestionsThisStep > 0 ? { agentQuestionsThisStep: 0 } : {};
   let produced: SubtaskSpec[] | undefined;
   if (def.produces === "subtasks" && idx === 0) {
-    const out = architectSubtasks(result);
-    if (!out.ok) return rejectArchitect(state, job, out.reason);
+    const out = architectSubtasks(result, state.subtasks.map((s) => s.key));
+    if (!out.ok) return rejectArchitect(state, job, out.reason, p);
     produced = out.subtasks;
   }
   const known = produced ?? state.subtasks.map((s) => s.spec);
@@ -348,6 +515,10 @@ function transitionInner(state: TaskState, event: EngineEvent, p: PipelineDef): 
       return onJobFinished(state, event, p);
 
     case "job_unparseable":
+      if (state.stage === "building" && isSubtaskStepJob(event.job, p)) {
+        const cur = checkSubtaskJob(state, event.job, p);
+        if ("error" in cur) return fail(cur.error);
+      }
       if (event.attempt < 2) return merge(none(), { jobs: [spec(event.job)] });
       return escalate(event.job, `agent output could not be parsed after ${event.attempt} attempts`, p);
 
@@ -366,7 +537,17 @@ function transitionInner(state: TaskState, event: EngineEvent, p: PipelineDef): 
       }
       if (!event.resumeJob) return fail(`decision ${event.decisionId} has no job to resume`);
       const j = event.resumeJob;
-      return merge(none(), { jobs: [{ ...spec(j), input: { ...j.input, ownerAnswer: event.answer } }] });
+      const resume = merge(none(), { jobs: [{ ...spec(j), input: { ...j.input, ownerAnswer: event.answer } }] });
+      // A loop-capped subtask resumes at the resumed job's step with a fresh loop budget.
+      const sub = state.stage === "building" && j.subtaskId !== undefined
+        ? state.subtasks.find((s) => s.id === j.subtaskId) : undefined;
+      if (sub?.stage === "escalated") {
+        const i = applicableSteps(sub.spec, p).findIndex((s) => s.role === j.role && stepMode(s) === j.mode);
+        return merge(resume, {
+          subtaskPatches: [{ id: sub.id, patch: { stage: "in_progress", stepIndex: Math.max(i, 0), loopCount: 0 } }],
+        });
+      }
+      return resume;
     }
 
     case "owner_approved": {
