@@ -38,6 +38,16 @@ describe("detectLimit", () => {
     expect(nextBackoff(10)).toBe(120);
   });
 
+  it("parses epoch already in ms", () => {
+    const r = detectLimit("usage limit reached|1900000000000", now);
+    expect(r.resetAt?.getTime()).toBe(1900000000000);
+  });
+
+  it("'resets 3pm' at 4pm now -> tomorrow", () => {
+    const r = detectLimit("usage limit reached, resets 3pm", new Date(2026, 10, 28, 16, 0, 0));
+    expect(r.resetAt).toEqual(new Date(2026, 10, 29, 15, 0, 0));
+  });
+
   it("not a limit", () => {
     expect(detectLimit("all good", now)).toEqual({ hit: false, resetAt: null });
   });

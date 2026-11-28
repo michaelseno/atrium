@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Fake `claude` binary for tests. Scenario via FAKE_CLAUDE_SCENARIO.
-import { writeFileSync } from "node:fs";
+import { writeFileSync, readFileSync, statSync } from "node:fs";
+import { spawn } from "node:child_process";
 
 const scenario = process.env.FAKE_CLAUDE_SCENARIO ?? "ok";
 const argvFile = process.env.FAKE_CLAUDE_ARGV_FILE;
@@ -9,11 +10,17 @@ process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => (stdin += c));
 process.stdin.on("end", () => {
   if (argvFile) {
+    const pf = process.argv[process.argv.indexOf("--append-system-prompt-file") + 1];
+    let systemPrompt = null, promptMode = null;
+    try { systemPrompt = readFileSync(pf, "utf8"); promptMode = statSync(pf).mode & 0o777; } catch {}
     writeFileSync(
       argvFile,
       JSON.stringify({
         argv: process.argv.slice(2),
         stdin,
+        systemPrompt,
+        promptMode,
+        promptFile: pf,
         hasApiKey: "ANTHROPIC_API_KEY" in process.env,
         configDir: process.env.CLAUDE_CONFIG_DIR ?? null,
       }),
@@ -34,6 +41,17 @@ process.stdin.on("end", () => {
     case "crash":
       process.stderr.write("boom\n");
       process.exit(2);
+      break;
+    case "grandchild": {
+      // grandchild inherits stdio pipes and outlives SIGTERM of the direct child
+      const gc = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], { stdio: "inherit" });
+      writeFileSync(process.env.FAKE_CLAUDE_PID_FILE, String(gc.pid));
+      process.on("SIGTERM", () => {});
+      setInterval(() => {}, 1000);
+      break;
+    }
+    case "garbage":
+      process.stdout.write("not json at all");
       break;
     case "slow":
       setInterval(() => {}, 1000);

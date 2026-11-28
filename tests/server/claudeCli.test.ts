@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ClaudeCliRunner } from "../../src/server/runners/claudeCli";
@@ -40,7 +40,7 @@ afterEach(() => {
 describe("ClaudeCliRunner", () => {
   it("passes isolation and tool flags", async () => {
     await runner().run(req());
-    const { argv: a, stdin } = argv();
+    const { argv: a, stdin, systemPrompt, promptMode } = argv();
     expect(a).toContain("-p");
     expect(a).not.toContain("--bare");
     expect(a[a.indexOf("--output-format") + 1]).toBe("json");
@@ -50,7 +50,9 @@ describe("ClaudeCliRunner", () => {
     expect(a[a.indexOf("--disallowedTools") + 1]).toBe("Bash(git push:*)");
     const f = a[a.indexOf("--append-system-prompt-file") + 1];
     expect(f.startsWith(join(dir, "prompts"))).toBe(true);
-    expect(readFileSync(f, "utf8")).toBe("SYS PROMPT");
+    expect(systemPrompt).toBe("SYS PROMPT");
+    expect(promptMode).toBe(0o600);
+    expect(existsSync(f)).toBe(false);
     expect(stdin).toBe("do the thing");
   });
 
@@ -109,8 +111,47 @@ describe("ClaudeCliRunner", () => {
     expect(o).toMatchObject({ kind: "error", message: "timeout" });
   });
 
-  it("writes system prompt file into promptDir", async () => {
+  it("removes the system prompt file after the run", async () => {
     await runner().run(req());
-    expect(readdirSync(join(dir, "prompts")).length).toBeGreaterThan(0);
+    expect(readdirSync(join(dir, "prompts"))).toEqual([]);
+  });
+
+  it("exit 0 with non-JSON output -> error", async () => {
+    scenario("garbage");
+    const o = await runner().run(req());
+    expect(o).toMatchObject({ kind: "error", message: "unparseable claude output" });
+  });
+
+  it("setting-sources mode does not leak CLAUDE_CONFIG_DIR", async () => {
+    process.env.CLAUDE_CONFIG_DIR = "/should/not/leak";
+    try {
+      await runner().run(req());
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    }
+    expect(argv().configDir).toBeNull();
+  });
+
+  it("config-dir without configDir errors before writing a prompt file", async () => {
+    const o = await runner({ isolation: "config-dir" }).run(req());
+    expect(o.kind).toBe("error");
+    expect(existsSync(join(dir, "prompts"))).toBe(false);
+  });
+
+  it("timeout resolves and kills a grandchild holding the pipes", async () => {
+    scenario("grandchild");
+    const pidFile = join(dir, "gc.pid");
+    process.env.FAKE_CLAUDE_PID_FILE = pidFile;
+    try {
+      const o = await runner({ killGraceMs: 300 }).run(req({ timeoutMs: 500 }));
+      expect(o).toMatchObject({ kind: "error", message: "timeout" });
+    } finally {
+      delete process.env.FAKE_CLAUDE_PID_FILE;
+    }
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    await new Promise((r) => setTimeout(r, 200));
+    let alive = true;
+    try { process.kill(pid, 0); } catch { alive = false; }
+    expect(alive).toBe(false);
   });
 });

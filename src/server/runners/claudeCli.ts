@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { join, resolve as resolvePath } from "node:path";
 import { randomUUID } from "node:crypto";
 import { detectLimit } from "./limits";
 import type { RunOutcome, RunRequest, Runner } from "./types";
@@ -10,9 +10,12 @@ export interface ClaudeCliOptions {
   isolation: "setting-sources" | "config-dir";
   configDir?: string;
   promptDir: string;
+  /** Grace between SIGTERM and SIGKILL on timeout (default 5000). */
+  killGraceMs?: number;
 }
 
 const KILL_GRACE_MS = 5000;
+
 
 /**
  * Runs `claude -p`. Never uses --bare and never forwards ANTHROPIC_API_KEY,
@@ -27,9 +30,13 @@ export class ClaudeCliRunner implements Runner {
   }
 
   async run(req: RunRequest): Promise<RunOutcome> {
-    mkdirSync(this.opts.promptDir, { recursive: true });
-    const promptFile = join(this.opts.promptDir, `system-${randomUUID()}.md`);
-    writeFileSync(promptFile, req.system, "utf8");
+    if (this.opts.isolation === "config-dir" && !this.opts.configDir) {
+      return { kind: "error", message: "config-dir isolation requires configDir", raw: "" };
+    }
+    const promptDir = resolvePath(this.opts.promptDir);
+    mkdirSync(promptDir, { recursive: true });
+    const promptFile = join(promptDir, `system-${randomUUID()}.md`);
+    writeFileSync(promptFile, req.system, { encoding: "utf8", mode: 0o600 });
 
     const args = [
       "-p",
@@ -42,12 +49,10 @@ export class ClaudeCliRunner implements Runner {
     ];
     const env: NodeJS.ProcessEnv = { ...process.env };
     delete env.ANTHROPIC_API_KEY;
+    delete env.CLAUDE_CONFIG_DIR;
     if (this.opts.isolation === "setting-sources") {
       args.push("--setting-sources", "project,local");
     } else {
-      if (!this.opts.configDir) {
-        return { kind: "error", message: "config-dir isolation requires configDir", raw: "" };
-      }
       env.CLAUDE_CONFIG_DIR = this.opts.configDir;
     }
 
@@ -59,21 +64,34 @@ export class ClaudeCliRunner implements Runner {
       let settled = false;
       let killTimer: NodeJS.Timeout | undefined;
 
-      const child = spawn(this.bin, args, { cwd: req.cwd, env, stdio: ["pipe", "pipe", "pipe"], shell: false });
+      const child = spawn(this.bin, args, { cwd: req.cwd, env, stdio: ["pipe", "pipe", "pipe"], shell: false, detached: true });
 
       const finish = (o: RunOutcome) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
+        try { unlinkSync(promptFile); } catch { /* already gone */ }
         resolve(o);
+      };
+
+      const killGroup = (sig: NodeJS.Signals) => {
+        try {
+          if (child.pid) process.kill(-child.pid, sig);
+        } catch {
+          try { child.kill(sig); } catch { /* already dead */ }
+        }
       };
 
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill("SIGTERM");
-        killTimer = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
-        killTimer.unref();
+        killGroup("SIGTERM");
+        killTimer = setTimeout(() => {
+          killGroup("SIGKILL");
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish({ kind: "error", message: "timeout", raw: stdout + (stderr ? `\n${stderr}` : "") });
+        }, this.opts.killGraceMs ?? KILL_GRACE_MS);
       }, req.timeoutMs);
 
       child.stdout.setEncoding("utf8");
