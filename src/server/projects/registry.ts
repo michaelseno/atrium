@@ -1,0 +1,64 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { Repo } from "../db/repo";
+import type { ProjectRow, ProjectSettings } from "../domain/types";
+import { git } from "../git/git";
+
+export class NotAGitRepoError extends Error {
+  constructor(p: string) { super(`not a git repository: ${p}`); this.name = "NotAGitRepoError"; }
+}
+export class DuplicateProjectError extends Error {
+  constructor(p: string) { super(`project already registered: ${p}`); this.name = "DuplicateProjectError"; }
+}
+
+export interface Project extends Omit<ProjectRow, "settings_json"> { settings: ProjectSettings }
+
+export const ALWAYS_DENIED = [".env*", "**/.env*", ".claude/settings.local.json"];
+
+export function toProject(row: ProjectRow): Project {
+  const { settings_json, ...rest } = row;
+  return { ...rest, settings: JSON.parse(settings_json) as ProjectSettings };
+}
+
+/** `git@github.com:me/x.git`, `https://github.com/me/x(.git)`, `ssh://git@github.com/me/x` -> `me/x`; otherwise null. */
+export function parseGithubRepo(url: string): string | null {
+  const m = url.trim().match(/^(?:git@github\.com:|(?:https?|ssh|git):\/\/(?:[^@/]+@)?github\.com\/)([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/);
+  return m?.[1] ?? null;
+}
+
+export async function registerProject(
+  repo: Repo,
+  input: { path: string; name?: string; settings: Partial<ProjectSettings> },
+): Promise<Project> {
+  if (!input.settings.commands?.test) throw new Error("a test command is required (settings.commands.test)");
+
+  let real: string;
+  try { real = fs.realpathSync(path.resolve(input.path)); } catch { throw new NotAGitRepoError(input.path); }
+  const top = await git(real, ["rev-parse", "--show-toplevel"]);
+  if (top.code !== 0) throw new NotAGitRepoError(input.path);
+  const root = fs.realpathSync(top.stdout.trim());
+
+  if (repo.listProjects().some((p) => p.path === root)) throw new DuplicateProjectError(root);
+
+  const remote = await git(root, ["remote", "get-url", "origin"]);
+  const githubRepo = remote.code === 0 ? parseGithubRepo(remote.stdout) : null;
+
+  let defaultBranch = input.settings.defaultBranch ?? "";
+  if (!defaultBranch) {
+    const head = await git(root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+    defaultBranch = head.code === 0 ? head.stdout.trim().replace(/^origin\//, "") : "";
+  }
+  if (!defaultBranch) defaultBranch = "main";
+
+  const settings: ProjectSettings = {
+    commands: input.settings.commands,
+    deniedPaths: [...new Set([...ALWAYS_DENIED, ...(input.settings.deniedPaths ?? [])])],
+    defaultBranch,
+  };
+  const row = repo.insertProject({ name: input.name ?? path.basename(root), path: root, githubRepo, settings });
+  return toProject(row);
+}
+
+export function listProjects(repo: Repo): Project[] {
+  return repo.listProjects().map(toProject);
+}
