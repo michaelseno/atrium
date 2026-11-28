@@ -202,10 +202,34 @@ describe("fix round 1", () => {
     expect(g(b.path, "rev-parse", "--abbrev-ref", "HEAD").trim()).toBe(a.branch);
   });
 
+  it("moves a broken checkout aside instead of deleting it", async () => {
+    const { project } = mkProject();
+    const dataDir = path.join(tmp, "data" + n);
+    const a = await createTaskWorktree(project, task, dataDir);
+    fs.writeFileSync(path.join(a.path, "wip.txt"), "uncommitted\n");
+    fs.writeFileSync(path.join(a.path, ".git"), "gitdir: /nonexistent/nowhere\n");
+    const b = await createTaskWorktree(project, task, dataDir);
+    expect(b.path).toBe(a.path);
+    expect(b.warning).toMatch(/\.broken-/);
+    const aside = fs.readdirSync(path.dirname(a.path)).find((d) => d.includes(".broken-"))!;
+    expect(fs.readFileSync(path.join(path.dirname(a.path), aside, "wip.txt"), "utf8")).toBe("uncommitted\n");
+    expect(g(b.path, "rev-parse", "--abbrev-ref", "HEAD").trim()).toBe(a.branch);
+  });
+
+  it("rejects unsafe project/task ids", async () => {
+    const { project } = mkProject();
+    const dataDir = path.join(tmp, "data" + n);
+    await expect(createTaskWorktree(project, { id: "../x", title: "t" }, dataDir)).rejects.toThrow(/invalid task id/);
+    await expect(createTaskWorktree(project, { id: "a/b", title: "t" }, dataDir)).rejects.toThrow(/invalid task id/);
+    await expect(createTaskWorktree({ ...project, id: ".." } as Project, task, dataDir)).rejects.toThrow(/invalid project id/);
+  });
+
   it("does not hang when a background process holds stdout", async () => {
     const wt = await wtFor();
     const t0 = Date.now();
-    const ok = await runVerification(wt.path, { ...settings, commands: { test: "sleep 30 & echo started" } }, { timeoutMs: 10000 });
+    const pidFile = path.join(tmp, `sleeper${n}.pid`);
+    const ok = await runVerification(wt.path, { ...settings, commands: { test: `sleep 30 & echo $! > ${pidFile}; echo started` } }, { timeoutMs: 10000 });
+    try { process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* already gone */ }
     expect(ok.passed).toBe(true);
     expect(ok.output).toContain("started");
     expect(Date.now() - t0).toBeLessThan(8000);

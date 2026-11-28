@@ -43,6 +43,7 @@ function runShell(cmd: string, cwd: string, timeoutMs: number): Promise<ShellRes
     }, timeoutMs);
     child.on("error", (e) => finish({ code: null, output: output + `\nfailed to spawn: ${e.message}`, timedOut: false }));
     child.on("exit", (code, signal) => {
+      if (done) return; // timeout/error already resolved
       clearTimeout(timer); // the command finished; a lingering background holder is not a timeout
       const code2 = code ?? (signal ? 1 : null);
       grace = setTimeout(() => finish({ code: code2, output, timedOut: false }), DRAIN_GRACE_MS);
@@ -88,9 +89,13 @@ export async function createTaskWorktree(
   project: Project,
   task: { id: string; title: string },
   dataDir: string,
-): Promise<{ path: string; branch: string }> {
+): Promise<{ path: string; branch: string; warning?: string }> {
+  const SAFE_ID = /^[A-Za-z0-9_-]+$/;
+  if (!SAFE_ID.test(project.id)) throw new Error(`invalid project id: ${project.id}`);
+  if (!SAFE_ID.test(task.id)) throw new Error(`invalid task id: ${task.id}`);
   const wtPath = path.resolve(dataDir, "worktrees", project.id, task.id);
   const setup = project.settings.commands.setup;
+  let warning: string | undefined;
 
   // Existing healthy worktree: reuse it (idempotent), re-running setup only if it never completed.
   if (fs.existsSync(path.join(wtPath, ".git"))) {
@@ -99,7 +104,10 @@ export async function createTaskWorktree(
       await ensureSetup(wtPath, setup);
       return { path: wtPath, branch: head.stdout.trim() };
     }
-    fs.rmSync(wtPath, { recursive: true, force: true }); // broken checkout: rebuild below
+    // Possibly transient (moved repo, dubious ownership) and may hold uncommitted agent work: never delete, move aside.
+    const aside = `${wtPath}.broken-${Date.now()}`;
+    fs.renameSync(wtPath, aside);
+    warning = `worktree at ${wtPath} was unusable; moved aside to ${aside} and recreated`;
   }
 
   const branch = `feature/atrium-${task.id.slice(-6).toLowerCase()}-${slugify(task.title)}`;
@@ -119,7 +127,7 @@ export async function createTaskWorktree(
   else await mustGit(repo, ["worktree", "add", "--no-track", "-b", branch, wtPath, base]);
 
   await ensureSetup(wtPath, setup);
-  return { path: wtPath, branch };
+  return warning ? { path: wtPath, branch, warning } : { path: wtPath, branch };
 }
 
 interface StatusEntry { status: string; files: string[] } // files[0] = path, files[1] = rename/copy source
@@ -167,8 +175,11 @@ function escapesWorktree(realRoot: string, file: string): boolean {
  */
 async function neutralize(wt: string, file: string, untracked: boolean): Promise<void> {
   if (untracked) { fs.rmSync(path.join(wt, file), { force: true, recursive: true }); return; }
-  const inHead = (await git(wt, ["cat-file", "-e", `HEAD:${file}`])).code === 0;
-  if (inHead) {
+  const probe = await git(wt, ["cat-file", "-e", `HEAD:${file}`]);
+  const absent = probe.code === 1 ||
+    (probe.code === 128 && /does not exist|exists on disk, but not in/.test(probe.stderr));
+  if (probe.code !== 0 && !absent) throw new Error(`could not inspect HEAD for ${file}: ${probe.stderr.trim()}`);
+  if (!absent) {
     const r = await git(wt, ["restore", "--staged", "--worktree", "--source=HEAD", "--", file]);
     if (r.code !== 0) throw new Error(`could not restore blocked path ${file}: ${r.stderr.trim()}`);
     return;
