@@ -50,6 +50,8 @@ export function Header() {
               <span className="sep" aria-hidden="true">|</span>
               <span>{a.guardrails.runsThisWeek}/{a.guardrails.maxRunsPerWeek} this week</span>
             </button>
+          ) : activity.error instanceof api.ApiError && activity.error.status === 503 ? (
+            <span className="muted" role="status">Starting…</span>
           ) : activity.error ? (
             <span className="pill pill-error">Activity unavailable</span>
           ) : (

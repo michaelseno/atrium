@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError } from "./api";
 
 export interface StreamEvent { id: number; taskId: string | null; type: string; payload?: unknown; createdAt?: string }
 
@@ -73,14 +74,19 @@ export function useLive<T>(fetcher: () => Promise<T>, deps: unknown[], filter?: 
   const fetchRef = useRef(fetcher);
   fetchRef.current = fetcher;
 
-  const reload = useCallback(() => {
+  const retry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const reload = useCallback((): void => {
+    clearTimeout(retry.current);
     const mine = ++seq.current;
     fetchRef.current().then(
       (data) => {
         if (mine === seq.current) setState({ data });
       },
       (err: unknown) => {
-        if (mine === seq.current) setState((s) => ({ ...s, error: err instanceof Error ? err : new Error(String(err)) }));
+        if (mine !== seq.current) return;
+        setState((s) => ({ ...s, error: err instanceof Error ? err : new Error(String(err)) }));
+        // 503 = the engine is still starting: transient, retry quietly.
+        if (err instanceof ApiError && err.status === 503) retry.current = setTimeout(reload, 2000);
       },
     );
   }, []);
@@ -90,6 +96,7 @@ export function useLive<T>(fetcher: () => Promise<T>, deps: unknown[], filter?: 
     reload();
     return () => {
       seq.current++;
+      clearTimeout(retry.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);

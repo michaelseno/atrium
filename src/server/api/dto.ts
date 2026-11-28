@@ -14,6 +14,7 @@ export function dto(row: object): Record<string, unknown> {
   return out;
 }
 
-function safeParse(s: string): unknown {
+/** JSON.parse that yields null on malformed text. */
+export function safeParse(s: string): unknown {
   try { return JSON.parse(s); } catch { return null; }
 }

@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 
 const env = {
   ...process.env,
+  ATRIUM_DEV: "1",
   ATRIUM_DEV_TOKEN: randomBytes(24).toString("hex"),
   ATRIUM_DEV_ORIGIN: "http://localhost:5173",
 };

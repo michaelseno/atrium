@@ -143,6 +143,12 @@ describe("Header", () => {
     expect(within(panel).getByText(/16:30/)).toBeTruthy();
   });
 
+  it("shows a transient starting state on 503 from the activity call", async () => {
+    vi.mocked(api.getActivity).mockRejectedValue(new api.ApiError(503, "starting"));
+    wrap(<Header />);
+    expect(await screen.findByText("Starting…")).toBeTruthy();
+  });
+
   it("surfaces an error instead of crashing when the activity call fails", async () => {
     vi.mocked(api.getActivity).mockRejectedValue(new Error("down"));
     wrap(<Header />);
