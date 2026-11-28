@@ -109,10 +109,14 @@ describe("final_review", () => {
       ...empty, jobs: [{ role: "quality-reviewer", mode: "work", input: {} }],
     });
   });
-  it("quality-reviewer done → verify", () => {
+  it("quality-reviewer done → job release-manager (M4: PR text is written before the approval gate)", () => {
     expect(transition(fr, finished({ role: "quality-reviewer", mode: "work", input: {} }, res()), p)).toEqual({
-      ...empty, verify: {},
+      ...empty, jobs: [{ role: "release-manager", mode: "work", input: {} }],
     });
+  });
+  it("release-manager done in final_review → verify", () => {
+    expect(transition(fr, finished({ role: "release-manager", mode: "work", input: {} }, res({ data: { prTitle: "t", prBody: "b" } })), p))
+      .toEqual({ ...empty, verify: {} });
   });
   it("verification passed → stage awaiting_approval + job coordinator/release_summary", () => {
     expect(transition(fr, { type: "verification", passed: true, output: "all green" }, p)).toEqual({
@@ -141,15 +145,16 @@ describe("approval and release", () => {
         res({ data: { summaryMarkdown: "# Ready" } })), p);
     expect(t).toEqual({ ...empty, decision: { kind: "final_approval", card: { summaryMarkdown: "# Ready" } } });
   });
-  it("owner_approved → stage releasing + job release-manager", () => {
+  it("owner_approved → stage releasing + openPr directly, no agent job (M4)", () => {
     expect(transition(st({ stage: "awaiting_approval", openDecision: true, openDecisionKind: "final_approval" }), { type: "owner_approved" }, p)).toEqual({
-      ...empty, stage: "releasing", jobs: [{ role: "release-manager", mode: "work", input: {} }],
+      ...empty, stage: "releasing", openPr: true,
     });
   });
-  it("release-manager done → openPr", () => {
-    expect(transition(st({ stage: "releasing" }),
-      finished({ role: "release-manager", mode: "work", input: {} }, res({ data: { prTitle: "t", prBody: "b" } })), p))
-      .toEqual({ ...empty, openPr: true });
+  it("a release-manager result in releasing is not a step there (stale) → error", () => {
+    const t = transition(st({ stage: "releasing" }),
+      finished({ role: "release-manager", mode: "work", input: {} }, res({ data: { prTitle: "t", prBody: "b" } })), p);
+    expect(t.error).toMatch(/not a step of stage releasing/);
+    expect(t.openPr).toBeUndefined();
   });
   it("pr_opened → stage pr_opened", () => {
     expect(transition(st({ stage: "releasing" }), { type: "pr_opened", url: "https://x/pr/1" }, p)).toEqual({

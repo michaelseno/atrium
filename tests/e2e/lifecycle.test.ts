@@ -64,6 +64,9 @@ describe("e2e lifecycle", () => {
     // (auto) → building → final review → awaiting approval
     const fin = await w.waitDecision(id, "final_approval", 60_000);
     expect(fin.card.summaryMarkdown).toContain("Adds greet.txt");
+    // M4: the PR text exists before approval and is on the card the owner approves.
+    expect(fin.card.prTitle).toBe("Add greeting");
+    expect(fin.card.prBody).toContain("Adds greet.txt.");
     const atApproval = await w.task(id);
     expect(atApproval.task.stage).toBe("awaiting_approval");
     expect(fin.reviewedSha).toBe(atApproval.task.verifiedSha);
@@ -72,7 +75,7 @@ describe("e2e lifecycle", () => {
     expect(git(w.origin, ["branch", "--list"])).not.toContain("atrium");
     expect(w.prCreates()).toHaveLength(0);
 
-    await w.ok("POST", `/api/tasks/${id}/approve`);
+    await w.approve(id);
     const done = await w.waitStage(id, "pr_opened", 60_000);
 
     // Stage pr_opened, PR url stored, branch on origin at exactly the reviewed commit.
@@ -104,7 +107,8 @@ describe("e2e lifecycle", () => {
     const roles = w.calls().map((c) => `${c.role}/${c.mode}`);
     expect(roles).toEqual([
       "po/refine", "po/refine", "architect/work", "coordinator/summarize_blocker", "architect/work",
-      "dev-backend/work", "qa/work", "qa/final", "quality-reviewer/work", "coordinator/release_summary", "release-manager/work",
+      // M4: release-manager writes the PR text in final_review, before the approval summary/gate.
+      "dev-backend/work", "qa/work", "qa/final", "quality-reviewer/work", "release-manager/work", "coordinator/release_summary",
     ]);
     // Every agent, refinement (po) included, runs in the task worktree, never in the owner's checkout
     // (I1). All with no settings sources (ADR-001) and only the allow-listed env.
@@ -133,7 +137,8 @@ describe("e2e lifecycle", () => {
     sseReq.destroy();
 
     // A finished task refuses further owner actions.
-    expect((await w.request("POST", `/api/tasks/${id}/approve`)).status).toBe(409);
+    const spent = decisions.find((d) => d.kind === "final_approval")!;
+    expect((await w.request("POST", `/api/tasks/${id}/approve`, { decisionId: spent.id, reviewedSha: spent.reviewedSha })).status).toBe(409);
     await w.stop();
   }, 120_000);
 });

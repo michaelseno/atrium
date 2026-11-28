@@ -362,12 +362,36 @@ describe("routes", () => {
   it("approve rejected unless awaiting_approval", async () => {
     const s = setup();
     const t = mkTask(s, "building");
-    const r = await s.app.inject({ method: "POST", url: `/api/tasks/${t.id}/approve`, headers: MUT });
+    const body = { decisionId: "d1", reviewedSha: "a".repeat(40) };
+    const r = await s.app.inject({ method: "POST", url: `/api/tasks/${t.id}/approve`, headers: MUT, payload: body });
     expect(r.statusCode).toBe(409);
-    expect(r.json().error).toMatch(/no final_approval decision is open/);
+    expect(r.json().error).toMatch(/no open final_approval decision/);
     const w = mkTask(s, "awaiting_approval"); // stage right but no decision open
-    expect((await s.app.inject({ method: "POST", url: `/api/tasks/${w.id}/approve`, headers: MUT })).statusCode).toBe(409);
-    expect((await s.app.inject({ method: "POST", url: "/api/tasks/nope/approve", headers: MUT })).statusCode).toBe(404);
+    expect((await s.app.inject({ method: "POST", url: `/api/tasks/${w.id}/approve`, headers: MUT, payload: body })).statusCode).toBe(409);
+    expect((await s.app.inject({ method: "POST", url: "/api/tasks/nope/approve", headers: MUT, payload: body })).statusCode).toBe(404);
+  });
+
+  it("approve requires {decisionId, reviewedSha} matching the open final_approval decision (M2)", async () => {
+    const s = setup();
+    const t = mkTask(s, "awaiting_approval");
+    const sha = "b".repeat(40);
+    const d = s.repo.insertDecision({ taskId: t.id, kind: "final_approval", card: { summaryMarkdown: "ok" }, reviewedSha: sha });
+    const post = (payload?: object) => s.app.inject({ method: "POST", url: `/api/tasks/${t.id}/approve`, headers: MUT, ...(payload ? { payload } : {}) });
+    expect((await post()).statusCode).toBe(400);
+    expect((await post({ decisionId: d.id })).statusCode).toBe(400);
+    expect((await post({ decisionId: d.id, reviewedSha: "nothex" })).statusCode).toBe(400);
+    const wrongSha = await post({ decisionId: d.id, reviewedSha: "c".repeat(40) });
+    expect(wrongSha.statusCode).toBe(409);
+    expect(wrongSha.json().error).toMatch(/does not match the decision's reviewed commit/);
+    const wrongId = await post({ decisionId: "01OTHER", reviewedSha: sha });
+    expect(wrongId.statusCode).toBe(409);
+    expect(wrongId.json().error).toMatch(/is not the open final_approval decision/);
+    expect(s.repo.getDecision(d.id)!.status).toBe("open");
+    expect(s.repo.getTask(t.id)!.stage).toBe("awaiting_approval");
+    const okRes = await post({ decisionId: d.id, reviewedSha: sha });
+    expect(okRes.statusCode).toBe(200);
+    expect(s.repo.getDecision(d.id)!.status).toBe("answered");
+    expect(s.repo.getTask(t.id)!.stage).toBe("releasing");
   });
 
   it("send-back requires notes and an open final approval", async () => {

@@ -120,6 +120,11 @@ function happy(over: Partial<Record<string, (c: Call, k: number) => RunOutcome |
 const types = (repo: Repo, taskId: string) =>
   (repo.db.prepare("SELECT type, payload_json FROM events WHERE task_id = ? ORDER BY id").all(taskId) as { type: string; payload_json: string }[]);
 const branchLog = (wt: string) => g(wt, "log", "--format=%s", "main..HEAD").trim().split("\n").filter(Boolean).reverse();
+/** What the dashboard sends with an approval (M2): the open final_approval decision and its reviewed commit. */
+function openApproval(repo: Repo, taskId: string): { decisionId: string; reviewedSha: string } {
+  const d = repo.listDecisions({ taskId, status: "open" }).find((x) => x.kind === "final_approval");
+  return { decisionId: d?.id ?? "none", reviewedSha: d?.reviewed_sha ?? "none" };
+}
 
 // ------------------------------------------------------------------ tests
 
@@ -141,7 +146,8 @@ describe("Engine", () => {
     const decisions = repo.listDecisions({ taskId: task.id });
     expect(decisions).toHaveLength(1);
     expect(decisions[0]!).toMatchObject({ kind: "final_approval", status: "open" });
-    expect(JSON.parse(decisions[0]!.card_json)).toEqual({ summaryMarkdown: "## Ready" });
+    // M4: the approval card carries the PR text written before the gate.
+    expect(JSON.parse(decisions[0]!.card_json)).toEqual({ summaryMarkdown: "## Ready", prTitle: "Add login", prBody: "Body" });
     expect(decisions[0]!.reviewed_sha).toBe(g(t.worktree_path!, "rev-parse", "HEAD").trim());
 
     // roles ran in pipeline order
@@ -149,7 +155,7 @@ describe("Engine", () => {
       "po/refine", "architect/work", "uiux/work",
       "dev-backend/work", "qa/work",
       "dev-frontend/work", "design-reviewer/work", "qa/work",
-      "qa/final", "quality-reviewer/work", "coordinator/release_summary",
+      "qa/final", "quality-reviewer/work", "release-manager/work", "coordinator/release_summary",
     ]);
     expect(runner.calls.find((c) => c.role === "architect")!.model).toBe("opus");
     // run provenance (unknown values null: the scripted runner reports no model / cli version)
@@ -191,12 +197,14 @@ describe("Engine", () => {
     expect(g(t.worktree_path!, "status", "--porcelain").trim()).toBe("");
     for (const j of repo.listJobs({ taskId: task.id })) expect(j.status).toBe("done");
 
-    // release (R3): approval -> release-manager -> push + PR -> pr_opened
-    expect((await engine.approve(task.id)).ok).toBe(true);
+    // release (R3, M4): approval -> push + PR with the approved text -> pr_opened (no agent runs after approval)
+    const callsBefore = runner.calls.length;
+    expect((await engine.approve(task.id, openApproval(repo, task.id))).ok).toBe(true);
     expect(JSON.parse(repo.getDecision(decisions[0]!.id)!.answer_json!)).toEqual({ approved: true });
     await engine.runUntilIdle();
     const fin = repo.getTask(task.id)!;
     expect(fin.stage).toBe("pr_opened");
+    expect(runner.calls.length).toBe(callsBefore);
     expect(fin.pr_url).toBe(PR_URL);
     expect(g(origin, "branch", "--list", fin.branch!).trim()).not.toBe("");
   }, 60_000);
@@ -316,17 +324,58 @@ describe("Engine", () => {
   }
 
   it("approval is bound to the reviewed HEAD: a later commit makes the PR step refuse and escalate", async () => {
-    const { repo, engine, task, wt } = await toApproval(happy({}, [S1]), "Bound");
-    await engine.approve(task.id);
+    const { repo, engine, task, wt, runner } = await toApproval(happy({}, [S1]), "Bound");
+    const reviewed = g(wt, "rev-parse", "HEAD").trim();
     fs.writeFileSync(path.join(wt, "sneaky.txt"), "x\n");
     g(wt, "add", "-A"); g(wt, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "after review");
+    const callsBefore = runner.calls.length;
+    expect((await engine.approve(task.id, openApproval(repo, task.id))).ok).toBe(true);
     await engine.runUntilIdle();
     expect(repo.getTask(task.id)!.stage).toBe("releasing");
     const open = repo.listDecisions({ taskId: task.id, status: "open" });
     expect(open).toHaveLength(1);
-    expect(JSON.parse(open[0]!.card_json)).toMatchObject({ title: "Pull request could not be opened" });
-    expect(JSON.parse(open[0]!.card_json).context).toMatch(/reviewed commit/);
+    // M4: an engine-error card whose Retry re-runs only the push/PR step (no agent re-run).
+    const card = JSON.parse(open[0]!.card_json);
+    expect(card.title).toBe("Engine error: a side effect failed");
+    expect(card.context).toMatch(/pull request could not be opened: .*reviewed commit/);
     expect(types(repo, task.id).some((e) => e.type === "pr_failed")).toBe(true);
+    // Restore the reviewed commit and retry: the approved text is published, nothing else runs.
+    g(wt, "reset", "-q", "--hard", reviewed);
+    expect((await engine.answerDecision(open[0]!.id, "retry")).ok).toBe(true);
+    await engine.runUntilIdle();
+    expect(repo.getTask(task.id)!.stage).toBe("pr_opened");
+    expect(runner.calls.length).toBe(callsBefore);
+  }, 60_000);
+
+  it("PR text is written before approval, sanitized, shown on the card and published as approved (M4)", async () => {
+    const calls: string[][] = [];
+    let body = "";
+    const gh: GhExec = async (args) => {
+      calls.push(args);
+      if (args[1] === "create") body = fs.readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
+      return fakeGh(args);
+    };
+    const ctx = setup(happy({
+      "release-manager/work": () => done({
+        prTitle: "feat: add login for @alice\nsecond line",
+        prBody: "Fixes #12. Closes me/app#7, see https://github.com/me/app/issues/9 — cc @org/team, mail a@b.com",
+      }),
+    }, [S1]), { gh });
+    const { project } = mkProject(ctx.repo);
+    const task = await ctx.engine.createTask({ projectId: project.id, title: "PR text", idea: "i" });
+    await ctx.engine.runUntilIdle();
+    await ctx.engine.lock(task.id);
+    await ctx.engine.runUntilIdle();
+    const [d] = ctx.repo.listDecisions({ taskId: task.id, status: "open" });
+    const card = JSON.parse(d!.card_json);
+    expect(card.prTitle).toBe("feat: add login for @​alice second line");
+    expect(card.prBody).toBe("Refs #12. Refs me/app#7, see https://github.com/me/app/issues/9 — cc @​org/team, mail a@b.com");
+    await ctx.engine.approve(task.id, openApproval(ctx.repo, task.id));
+    await ctx.engine.runUntilIdle();
+    const create = calls.find((c) => c[0] === "pr" && c[1] === "create")!;
+    expect(create).toContain(`--title=${card.prTitle}`);
+    expect(body.startsWith(card.prBody)).toBe(true);
+    expect(ctx.repo.getTask(task.id)!.stage).toBe("pr_opened");
   }, 60_000);
 
   it("send-back invalidates the approval decision; the next approval binds to the new HEAD", async () => {
@@ -346,7 +395,7 @@ describe("Engine", () => {
     expect(finals[1]!.status).toBe("open");
     expect(finals[1]!.reviewed_sha).toBe(g(wt, "rev-parse", "HEAD").trim());
     expect(finals[1]!.reviewed_sha).not.toBe(firstSha);
-    await engine.approve(task.id);
+    await engine.approve(task.id, openApproval(repo, task.id));
     expect(repo.getDecision(first.id)!.status).toBe("invalidated"); // the old one is never reused
     await engine.runUntilIdle();
     expect(repo.getTask(task.id)!.stage).toBe("pr_opened");
@@ -375,7 +424,7 @@ describe("Engine", () => {
       expect(types(repo, task.id).some((e) => e.type === "job_failed")).toBe(true);
 
       broken = false;
-      expect((await engine.answerDecision(d!.id, "Retry")).ok).toBe(true);
+      expect((await engine.answerDecision(d!.id, "retry")).ok).toBe(true);
       await engine.runUntilIdle();
       expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
     }, 60_000);
@@ -413,7 +462,7 @@ describe("Engine", () => {
       expect(repo.listRuns(repo.listJobs({ taskId: task.id }).find((j) => j.role === "architect")!.id)).toHaveLength(0);
 
       fs.renameSync(path.join(owner, ".git-away"), path.join(owner, ".git"));
-      expect((await engine.answerDecision(d!.id, "Retry")).ok).toBe(true);
+      expect((await engine.answerDecision(d!.id, "retry")).ok).toBe(true);
       expect(repo.getDecision(d!.id)!.status).toBe("answered");
       expect(repo.listEffects({ taskId: task.id, status: "failed" })).toHaveLength(0);
       await engine.runUntilIdle();
@@ -450,17 +499,25 @@ describe("Engine", () => {
       expect(repo.listEffects({ taskId: task.id, status: "failed" })).toHaveLength(0);
     }, 60_000);
 
-    it("answering 'Cancel task' on an engine-error card cancels instead of retrying", async () => {
+    it("only the exact 'cancel' action id cancels on an engine-error card; labels and free text do nothing (M5)", async () => {
       const { repo, engine } = setup(happy({}, [S1]));
       const { project } = mkProject(repo);
-      for (const answer of ["Cancel task", "cancel"]) {
-        const task = await engine.createTask({ projectId: project.id, title: `C ${answer}`, idea: "i" });
+      {
+        const task = await engine.createTask({ projectId: project.id, title: "C cancel", idea: "i" });
         await engine.runUntilIdle();
         const j = repo.insertJob({ taskId: task.id, role: "po", mode: "refine", input: {}, runner: "claude-cli" });
         repo.updateJob(j.id, { status: "running", attempts: 3 });
         await engine.recover();
         const [d] = repo.listDecisions({ taskId: task.id, status: "open" });
-        expect((await engine.answerDecision(d!.id, answer)).ok).toBe(true);
+        const queuedBefore = repo.listJobs({ taskId: task.id, status: "queued" }).length;
+        for (const bad of ["Cancel task", "Retry", "CANCEL", " cancel", "please retry", "retry it"]) {
+          const r = await engine.answerDecision(d!.id, bad);
+          expect(r).toEqual({ ok: false, error: "answer with one of this card's actions: retry, cancel" });
+        }
+        expect(repo.getTask(task.id)!.stage).toBe("refining");
+        expect(repo.getDecision(d!.id)!.status).toBe("open");
+        expect(repo.listJobs({ taskId: task.id, status: "queued" })).toHaveLength(queuedBefore);
+        expect((await engine.answerDecision(d!.id, "cancel")).ok).toBe(true);
         expect(repo.getTask(task.id)!.stage).toBe("cancelled");
         expect(repo.listJobs({ taskId: task.id, status: "queued" })).toHaveLength(0);
         expect(repo.getDecision(d!.id)!.status).toBe("answered");
@@ -580,7 +637,8 @@ describe("Engine", () => {
         expect(a.repo.getTask(task.id)!.stage).toBe("building");
         expect(a.repo.listEffects({ taskId: task.id, status: "pending" })).toHaveLength(1);
       } else {
-        await a.engine.approve(task.id);
+        // M4: approve returns once the decision is recorded; the push/PR effect (where the process "dies") follows.
+        expect((await a.engine.approve(task.id, openApproval(a.repo, task.id))).ok).toBe(true);
         await a.engine.runUntilIdle();
         expect(a.repo.getTask(task.id)!.stage).toBe("releasing");
         expect(a.repo.listEffects({ taskId: task.id, status: "pending" })).toHaveLength(1);
@@ -593,7 +651,7 @@ describe("Engine", () => {
       await b.engine.runUntilIdle();
       if (o.crashAt === "after_commit") {
         expect(b.repo.getTask(task.id)!.stage).toBe("awaiting_approval");
-        await b.engine.approve(task.id);
+        await b.engine.approve(task.id, openApproval(b.repo, task.id));
         await b.engine.runUntilIdle();
       }
       const t = b.repo.getTask(task.id)!;

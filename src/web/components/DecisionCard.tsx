@@ -120,8 +120,25 @@ function Escalation({ decision, onDone }: { decision: Open; onDone?: () => void 
   );
 }
 
+/** M4: the PR text written before approval; approving publishes exactly this. */
+function prText(decision: Open): { title: string; body: string } | null {
+  const c = (decision.card ?? {}) as { prTitle?: unknown; prBody?: unknown };
+  return typeof c.prTitle === "string" && c.prTitle ? { title: c.prTitle, body: typeof c.prBody === "string" ? c.prBody : "" } : null;
+}
+
+function PrPreview({ pr }: { pr: { title: string; body: string } | null }) {
+  if (!pr) return <p className="muted">No pull request text was provided; the task title will be used.</p>;
+  return (
+    <section aria-label="Pull request text" className="pr-preview">
+      <h3>Pull request: {pr.title}</h3>
+      {pr.body ? <Markdown source={pr.body} /> : <p className="muted">(empty body)</p>}
+    </section>
+  );
+}
+
 function FinalApproval({ decision, onDone }: { decision: Open; onDone?: () => void }) {
   const summary = String((decision.card as { summaryMarkdown?: unknown } | null)?.summaryMarkdown ?? "");
+  const pr = prText(decision);
   const { busy, error, run } = useAction();
   const [confirm, setConfirm] = useState(false);
   const [notes, setNotes] = useState("");
@@ -131,6 +148,7 @@ function FinalApproval({ decision, onDone }: { decision: Open; onDone?: () => vo
       <Header decision={decision} kindLabel="Final approval" />
       <h2 id={`dc-${decision.id}`}>Release summary</h2>
       {summary ? <Markdown source={summary} /> : <p className="muted">No summary was provided.</p>}
+      <PrPreview pr={pr} />
       {decision.reviewedSha && <p className="small">Reviewed commit: <code>{decision.reviewedSha.slice(0, 7)}</code></p>}
       <div className="dialog-actions">
         <button type="button" className="btn btn-primary" disabled={busy} onClick={() => setConfirm(true)}>Approve</button>
@@ -151,7 +169,12 @@ function FinalApproval({ decision, onDone }: { decision: Open; onDone?: () => vo
       {confirm && (
         <ApproveDialog
           decision={decision} busy={busy} onClose={() => setConfirm(false)}
-          onApprove={async () => { setConfirm(false); if (await run(() => api.approve(decision.taskId))) onDone?.(); }}
+          onApprove={async () => {
+            setConfirm(false);
+            const reviewedSha = decision.reviewedSha;
+            if (!reviewedSha) return; // the dialog keeps Approve disabled without one
+            if (await run(() => api.approve(decision.taskId, { decisionId: decision.id, reviewedSha }))) onDone?.();
+          }}
         />
       )}
     </article>
@@ -171,6 +194,7 @@ function ApproveDialog({ decision, busy, onClose, onApprove }: { decision: Open;
     return () => { live = false; };
   }, [decision.taskId]);
   const sha = decision.reviewedSha ? decision.reviewedSha.slice(0, 7) : null;
+  const pr = prText(decision);
   const ready = state.status === "ready" && !!state.branch && !!sha;
   return (
     <Dialog title="Approve and open PR?" onClose={onClose}>
@@ -179,7 +203,8 @@ function ApproveDialog({ decision, busy, onClose, onApprove }: { decision: Open;
       {state.status === "ready" && (
         <p>
           Approving <strong>{state.title}</strong>{state.branch && <> on branch <code>{state.branch}</code></>}
-          {sha && <> at commit <code>{sha}</code></>} is your validation for this change. Atrium will push the branch and open a pull request.
+          {sha && <> at commit <code>{sha}</code></>} is your validation for this change. Atrium will push the branch and open a pull request
+          {pr ? <> titled <strong>{pr.title}</strong> with the body shown on the card.</> : <> titled with the task title.</>}
         </p>
       )}
       {state.status !== "loading" && !ready && (

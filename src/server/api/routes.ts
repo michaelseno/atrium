@@ -61,6 +61,8 @@ const CreateTaskBody = z.object({ projectId: z.string().min(1).max(100), title: 
 const MessageBody = z.object({ text: text() });
 const SendBackBody = z.object({ notes: text() });
 const AnswerBody = z.object({ answer: text() });
+/** M2: the approval names the decision and commit the owner reviewed. */
+const ApproveBody = z.object({ decisionId: z.string().min(1).max(100), reviewedSha: z.string().regex(/^[0-9a-f]{40}$/) }).strict();
 const TasksQuery = z.object({ stage: z.enum(TASK_STAGES).optional() });
 const DecisionsQuery = z.object({ status: z.enum(DECISION_STATUSES).optional() });
 const IdParams = z.object({ id: z.string().min(1).max(100) });
@@ -213,7 +215,11 @@ export function buildServer(o: ServerOptions): FastifyInstance {
 
   app.post("/api/tasks/:id/lock", async (req, reply) => result(reply, await engine.lock(taskId(req.params))));
 
-  app.post("/api/tasks/:id/approve", async (req, reply) => result(reply, await engine.approve(taskId(req.params))));
+  app.post("/api/tasks/:id/approve", async (req, reply) => {
+    const id = taskId(req.params);
+    const b = parse(ApproveBody, req.body, "body");
+    return result(reply, await engine.approve(id, b));
+  });
 
   app.post("/api/tasks/:id/send-back", async (req, reply) => {
     const id = taskId(req.params);

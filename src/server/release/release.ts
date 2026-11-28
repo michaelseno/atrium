@@ -13,6 +13,26 @@ const BRANCH_RE = /^(feature|bugfix)\/atrium-[A-Za-z0-9._\/-]+$/;
 const BASE_RE = /^[A-Za-z0-9][A-Za-z0-9._\/-]*$/;
 const PR_URL_RE = /https:\/\/\S+\/pull\/\d+/;
 
+const ZWSP = "​";
+// A GitHub @mention: `@` not preceded by a word char or `.` (so emails are left alone) and followed by a login.
+const MENTION_RE = /(?<![\w.])@(?=[A-Za-z0-9])/g;
+// Closing keyword + issue reference (`#12`, `owner/repo#12`, or an issues URL).
+const CLOSING_RE = /\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)((?:[\w.-]+\/[\w.-]+)?#(\d+)|https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/(\d+))/gi;
+
+/**
+ * M4: make agent-written PR text safe to publish. `@mentions` are broken with a zero-width space (no
+ * notifications), and closing keywords ("Fixes #12") for issues the task does not link become "Refs",
+ * so merging the PR cannot close unrelated issues. Idempotent. M1 tasks link no issues.
+ */
+export function sanitizePrText(text: string, linkedIssues: readonly number[] = []): string {
+  return text
+    .replace(MENTION_RE, `@${ZWSP}`)
+    .replace(CLOSING_RE, (m, _kw: string, sep: string, ref: string, a?: string, b?: string) => {
+      const num = Number(a ?? b);
+      return linkedIssues.includes(num) ? m : `Refs${sep}${ref}`;
+    });
+}
+
 export class ReleaseError extends Error {
   constructor(msg: string) { super(msg); this.name = "ReleaseError"; }
 }
@@ -41,8 +61,10 @@ function approvedSha(repo: Repo, taskId: string): string | null {
  * Not wired into engine effects here (Task 11 does that).
  */
 export async function openPullRequest(
-  repo: Repo, project: Project, task: TaskRow, pr: { prTitle: string; prBody: string }, gh: GhExec,
+  repo: Repo, project: Project, task: TaskRow, prIn: { prTitle: string; prBody: string }, gh: GhExec,
 ): Promise<{ url: string }> {
+  // Normally already sanitized when release-manager's output was stored (M4); re-applied as a backstop.
+  const pr = { prTitle: sanitizePrText(prIn.prTitle), prBody: sanitizePrText(prIn.prBody) };
   const fresh = repo.getTask(task.id);
   if (!fresh || fresh.stage !== "releasing") throw new ReleaseError(`task stage must be 'releasing' (got '${fresh?.stage}')`);
   const reviewedSha = approvedSha(repo, task.id);
@@ -66,9 +88,10 @@ export async function openPullRequest(
   const status = await git(fresh.worktree_path, ["status", "--porcelain"]);
   if (status.code !== 0 || status.stdout.trim() !== "") throw new ReleaseError("worktree has uncommitted changes; refusing to release");
 
-  // Plain push of exactly this branch; never force.
+  // Plain push of exactly the reviewed commit to this branch (M1): even if HEAD moved after the check
+  // above, only the approved SHA is published. Never force.
   // Credentials need the owner env; hooks stay off (git() always disables them, R10).
-  const push = await git(fresh.worktree_path, ["push", "-u", "origin", branch], { env: "inherit" });
+  const push = await git(fresh.worktree_path, ["push", "-u", "origin", `${reviewedSha}:refs/heads/${branch}`], { env: "inherit" });
   if (push.code !== 0) throw new ReleaseError(`git push failed: ${push.stderr.trim() || push.stdout.trim()}`);
 
   const existing = await gh(["pr", "list", "-R", ghRepo, "--head", branch, "--state", "open", "--json", "url"]);

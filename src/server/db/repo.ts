@@ -68,11 +68,13 @@ export class Repo {
     title?: string; stage?: TaskStage; branch?: string | null; worktreePath?: string | null; specMd?: string | null;
     agentQuestionsThisStep?: number; readyToLock?: number; warning?: string | null; designPath?: string | null;
     uiSpecPath?: string | null; qaReportPath?: string | null; specPath?: string | null; prUrl?: string | null;
+    prTitle?: string | null; prBody?: string | null;
   }): void {
     this.update("tasks", id, {
       title: "title", stage: "stage", branch: "branch", worktreePath: "worktree_path", specMd: "spec_md",
       agentQuestionsThisStep: "agent_questions_this_step", readyToLock: "ready_to_lock", warning: "warning",
       designPath: "design_path", uiSpecPath: "ui_spec_path", qaReportPath: "qa_report_path", specPath: "spec_path", prUrl: "pr_url", verifiedSha: "verified_sha",
+      prTitle: "pr_title", prBody: "pr_body",
     }, p, { updated_at: now() });
   }
 

@@ -20,6 +20,7 @@ import type { PipelineDef } from "../pipelines/schema";
 import type { GhExec } from "../context/snapshot";
 import type { EngineEvent, JobRef, TaskState, Transition } from "./machine";
 import { newSubtaskKeyOf } from "./subtasks";
+import { sanitizePrText } from "../release/release";
 
 export type VerifyFn = (wt: string, s: ProjectSettings) => Promise<{ passed: boolean; output: string }>;
 export type CommitFn = (wt: string, s: ProjectSettings, message: string) => Promise<{ committed: boolean; blocked: string[] }>;
@@ -196,8 +197,13 @@ export function applyEffects(t: Transition, ctx: EffectsCtx & ApplyInput): Pendi
     } else {
       const d = t.decision;
       const resumeJob = d.resumeJob ? { ...d.resumeJob, ...(d.resumeJob.subtaskId ? { subtaskId: resolve(d.resumeJob.subtaskId) } : {}) } : null;
-      const reviewedSha = d.kind === "final_approval" ? repo.getTask(taskId)?.verified_sha ?? null : null;
-      const row = repo.insertDecision({ taskId, subtaskId: resolve(d.subtaskId) ?? null, kind: d.kind, card: d.card, resumeJob, reviewedSha });
+      const cur = repo.getTask(taskId);
+      const reviewedSha = d.kind === "final_approval" ? cur?.verified_sha ?? null : null;
+      // M4: the approval card carries the PR text the owner approves; releasing publishes exactly that.
+      const card = d.kind === "final_approval"
+        ? { ...d.card, prTitle: cur?.pr_title || task.title, prBody: cur?.pr_body ?? "" }
+        : d.card;
+      const row = repo.insertDecision({ taskId, subtaskId: resolve(d.subtaskId) ?? null, kind: d.kind, card, resumeJob, reviewedSha });
       bus.append(taskId, "decision_opened", { decisionId: row.id, kind: d.kind });
     }
   }
@@ -216,11 +222,14 @@ export function applyEffects(t: Transition, ctx: EffectsCtx & ApplyInput): Pendi
   }
   if (t.verify) fx.verify = t.verify.subtaskId ? { subtaskId: resolve(t.verify.subtaskId)! } : {};
   if (t.openPr) {
-    const data = (event.type === "job_finished" ? event.result.data : undefined) as { prTitle?: unknown; prBody?: unknown } | undefined;
+    // M4: the text shown on the approved final_approval card (closed as answered above, same transaction).
+    const finals = repo.listDecisions({ taskId }).filter((d) => d.kind === "final_approval");
+    const approved = finals[finals.length - 1];
+    const card = (approved ? JSON.parse(approved.card_json) : {}) as { prTitle?: unknown; prBody?: unknown };
     fx.openPr = {
-      prTitle: typeof data?.prTitle === "string" ? data.prTitle : task.title,
-      prBody: typeof data?.prBody === "string" ? data.prBody : "",
-      jobId: event.type === "job_finished" ? event.job.id : null,
+      prTitle: typeof card.prTitle === "string" && card.prTitle ? card.prTitle : task.title,
+      prBody: typeof card.prBody === "string" ? card.prBody : "",
+      jobId: null,
     };
   }
   if (Object.keys(fx).length === 0) return null;
@@ -280,6 +289,10 @@ function rolePayload(ctx: EffectsCtx & ApplyInput, fx: SideEffects): void {
     docs.push({ kind: "ui", markdown: str("uiSpecMarkdown")! });
   } else if (job.role === "qa" && job.mode === "final" && str("reportMarkdown")) {
     docs.push({ kind: "qa", markdown: str("reportMarkdown")! });
+  } else if (job.role === "release-manager") {
+    // M4: written in final_review, before approval; the final_approval card carries exactly this text.
+    const title = (str("prTitle") ?? task.title).replace(/[\r\n]+/g, " ").trim().slice(0, 200) || task.title;
+    repo.updateTask(task.id, { prTitle: sanitizePrText(title), prBody: sanitizePrText(str("prBody") ?? "") });
   }
   if (docs.length) fx.docs = docs;
 }

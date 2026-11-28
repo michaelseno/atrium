@@ -9,7 +9,7 @@ import picomatch from "picomatch";
 import type { AgentResult, JobRow, JobSpec, PendingEffectRow, SubtaskSpec, TaskRow } from "../domain/types";
 import { buildSnapshot } from "../context/snapshot";
 import { git } from "../git/git";
-import { createTaskWorktree, identityArgs, writeSpec } from "../git/worktree";
+import { createTaskWorktree, identityArgs, safeEngineWritePath, writeSpec } from "../git/worktree";
 import { openPullRequest } from "../release/release";
 import { deniedGlobs, toProject } from "../projects/registry";
 import type { EngineEvent } from "./machine";
@@ -127,17 +127,12 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
       repo.updateTask(taskId, { prUrl: url });
       return { kind: "event", event: { type: "pr_opened", url } };
     } catch (e) {
-    if (isCrash(e)) throw e;
+      if (isCrash(e)) throw e;
       const msg = (e as Error).message;
       bus.append(taskId, "pr_failed", { error: msg });
-      const src = fx.openPr.jobId ? repo.getJob(fx.openPr.jobId) : undefined;
-      const resumeJob: JobSpec = src ? stripId(jobRef(src)) : { role: "release-manager", mode: "work", input: {} };
-      return {
-        kind: "escalate", resumeJob,
-        card: { title: "Pull request could not be opened", context: msg,
-          options: [{ label: "Retry", tradeoffs: "Re-runs release-manager and the push/PR step after you fix the cause." }],
-          recommendation: "Fix the cause (remote, gh auth, branch) and retry." },
-      };
+      // M4: the PR text was approved with the release; no agent re-runs here. The row is marked failed
+      // and the engine-error card's Retry re-runs exactly this push/PR step (same approved text).
+      throw new Error(`pull request could not be opened: ${msg}`);
     }
   }
   return null;
@@ -247,9 +242,7 @@ async function alreadyCommitted(wt: string, rel: string, md: string): Promise<bo
 
 /** Write one engine-owned doc and commit only that path. Idempotent: no commit when unchanged. */
 export async function commitDoc(wt: string, rel: string, md: string, message: string): Promise<boolean> {
-  const abs = path.join(wt, rel);
-  fs.mkdirSync(path.dirname(abs), { recursive: true });
-  fs.writeFileSync(abs, md.endsWith("\n") ? md : `${md}\n`);
+  fs.writeFileSync(safeEngineWritePath(wt, rel), md.endsWith("\n") ? md : `${md}\n`); // M3: no symlink escape
   const add = await git(wt, ["add", "--", rel]);
   if (add.code !== 0) throw new Error(`git add ${rel} failed: ${add.stderr.trim()}`);
   const diff = await git(wt, ["diff", "--cached", "--quiet", "--", rel]);

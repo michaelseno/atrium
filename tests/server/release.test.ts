@@ -7,7 +7,7 @@ import { openDb } from "../../src/server/db/connection";
 import { Repo } from "../../src/server/db/repo";
 import { toProject } from "../../src/server/projects/registry";
 import type { GhExec } from "../../src/server/context/snapshot";
-import { openPullRequest, PR_FOOTER } from "../../src/server/release/release";
+import { openPullRequest, PR_FOOTER, sanitizePrText } from "../../src/server/release/release";
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atrium-rel-")));
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -168,7 +168,9 @@ describe("openPullRequest", () => {
     const old = process.env.PATH; process.env.PATH = `${shimDir}:${old}`;
     try { await openPullRequest(s.repo, s.project, s.task, prArgs, f.gh); } finally { process.env.PATH = old; }
     const pushes = fs.readFileSync(log, "utf8").split("\n").filter((l) => /(^| )push( |$)/.test(l));
-    expect(pushes).toEqual([`-c core.hooksPath=/dev/null push -u origin ${s.branch}`]);
+    // M1: the reviewed SHA explicitly, to the task branch ref.
+    const sha = g(s.task.worktree_path!, "rev-parse", "HEAD").trim();
+    expect(pushes).toEqual([`-c core.hooksPath=/dev/null push -u origin ${sha}:refs/heads/${s.branch}`]);
     for (const l of pushes) expect(l).not.toMatch(/--force|--force-with-lease| -f\b/);
   });
 
@@ -223,5 +225,21 @@ describe("openPullRequest", () => {
     const s = setup(); const f = fakeGh(JSON.stringify([{ url: "javascript:x" }]));
     await openPullRequest(s.repo, s.project, s.task, { prTitle: "t", prBody: `B\n\n${PR_FOOTER}` }, f.gh);
     expect(f.body()).toBe(`B\n\n${PR_FOOTER}\n`);
+  });
+});
+
+describe("sanitizePrText (M4)", () => {
+  it("breaks @mentions, neutralizes closing keywords for unlinked issues, keeps linked ones, is idempotent", () => {
+    const s = sanitizePrText("Fixes #1, resolves: #2 and closed #3 by @bob (bob@example.com)", [2]);
+    expect(s).toBe("Refs #1, resolves: #2 and Refs #3 by @​bob (bob@example.com)");
+    expect(sanitizePrText(s, [2])).toBe(s);
+    expect(sanitizePrText("FIX https://github.com/a/b/issues/4")).toBe("Refs https://github.com/a/b/issues/4");
+    expect(sanitizePrText("prefix suffixes #5 hotfix #6")).toBe("prefix suffixes #5 hotfix #6");
+  });
+  it("openPullRequest publishes sanitized text even if given raw agent text", async () => {
+    const s = setup(); const f = fakeGh();
+    await openPullRequest(s.repo, s.project, s.task, { prTitle: "ping @carol", prBody: "Closes #8" }, f.gh);
+    expect(f.calls.find((c) => c[1] === "create")).toContain("--title=ping @​carol");
+    expect(f.body().startsWith("Refs #8")).toBe(true);
   });
 });

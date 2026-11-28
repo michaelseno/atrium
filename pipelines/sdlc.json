@@ -4,10 +4,10 @@
     { "stage": "planning",          "steps": [{ "role": "architect" }, { "role": "uiux", "when": "anySubtaskTag:ui" }],
       "produces": "subtasks", "next": "building" },
     { "stage": "building",          "subtasks": true, "next": "final_review" },
-    { "stage": "final_review",      "steps": [{ "role": "qa", "mode": "final" }, { "role": "quality-reviewer" }],
+    { "stage": "final_review",      "steps": [{ "role": "qa", "mode": "final" }, { "role": "quality-reviewer" }, { "role": "release-manager" }],
       "verify": true, "next": "awaiting_approval" },
     { "stage": "awaiting_approval", "gate": "owner_approval", "summaryRole": "coordinator", "next": "releasing", "sendBackTo": "planning" },
-    { "stage": "releasing",         "steps": [{ "role": "release-manager" }], "openPr": true, "next": "pr_opened" } ],
+    { "stage": "releasing",         "openPr": true, "next": "pr_opened" } ],
   "subtask": { "steps": [
       { "role": "dev-{area}", "commit": true },
       { "role": "design-reviewer",   "when": "tag:ui" },

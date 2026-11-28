@@ -259,13 +259,33 @@ export async function runVerification(
   return { passed, output: output.slice(-OUTPUT_TAIL) };
 }
 
+/**
+ * M3: create the parent directory of an engine-written file `rel` and return its absolute path, refusing
+ * if that directory (following symlinks, e.g. an agent-planted `docs -> /elsewhere`) resolves outside the
+ * worktree, or if the file itself is a symlink. Checked before mkdir (which would follow the link) and after.
+ */
+export function safeEngineWritePath(wt: string, rel: string): string {
+  const root = fs.realpathSync(wt);
+  const abs = path.join(wt, rel);
+  const parent = path.dirname(abs);
+  const refuse = (why: string) => new Error(`refusing to write ${rel}: ${why}`);
+  let probe = parent;
+  while (!fs.existsSync(probe) && path.dirname(probe) !== probe) probe = path.dirname(probe);
+  if (!isInside(root, fs.realpathSync(probe))) throw refuse("its directory resolves outside the worktree");
+  fs.mkdirSync(parent, { recursive: true });
+  if (!isInside(root, fs.realpathSync(parent))) throw refuse("its directory resolves outside the worktree");
+  let st: fs.Stats | undefined;
+  try { st = fs.lstatSync(abs); } catch { st = undefined; }
+  if (st?.isSymbolicLink()) throw refuse("the target is a symlink");
+  return abs;
+}
+
 /** `date` (default: now) names the file; the engine passes its clock so a retried write targets the same path. */
 export async function writeSpec(wt: string, slug: string, md: string, date: Date = new Date()): Promise<string> {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(slug)) throw new Error(`invalid spec slug: ${slug}`);
   const day = date.toISOString().slice(0, 10);
   const rel = `docs/product/${day}-${slug}-spec.md`;
-  fs.mkdirSync(path.join(wt, "docs/product"), { recursive: true });
-  fs.writeFileSync(path.join(wt, rel), md);
+  fs.writeFileSync(safeEngineWritePath(wt, rel), md);
   await mustGit(wt, ["add", "--", rel]);
   await mustGit(wt, [...(await identityArgs(wt)), "commit", "--quiet", "-m", `atrium: add product spec ${slug}`, "--", rel]);
   return rel;

@@ -103,7 +103,9 @@ export const listOpenDecisions = () =>
   request<{ decisions: (Decision & { taskTitle: string })[] }>("GET", "/api/decisions?status=open").then((r) => r.decisions);
 export const listRunners = () => request<{ runners: Runner[] }>("GET", "/api/runners").then((r) => r.runners);
 export const getActivity = () => request<AgentActivity>("GET", "/api/agents/activity");
-export const approve = (id: string) => request<{ ok: true }>("POST", `/api/tasks/${enc(id)}/approve`);
+/** M2: names the final_approval decision and the commit the owner reviewed; the server refuses a mismatch (409). */
+export const approve = (id: string, b: { decisionId: string; reviewedSha: string }) =>
+  request<{ ok: true }>("POST", `/api/tasks/${enc(id)}/approve`, b);
 export const sendBack = (id: string, notes: string) => request<{ ok: true }>("POST", `/api/tasks/${enc(id)}/send-back`, { notes });
 export const answerDecision = (id: string, answer: string) =>
   request<{ ok: true }>("POST", `/api/decisions/${enc(id)}/answer`, { answer });

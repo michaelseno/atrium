@@ -118,7 +118,7 @@ describe("e2e scenarios", () => {
 
     // Crash 2: SIGKILL while `gh pr create` runs, after it created the PR but before Atrium recorded it.
     w.hangNextPrCreate();
-    await w.ok("POST", `/api/tasks/${id}/approve`);
+    await w.approve(id);
     await waitFor("pr create in flight", () => fs.existsSync(path.join(w!.ghDir, "gh-create.pid")));
     await w.crash();
     w.killHungGh();
@@ -140,26 +140,25 @@ describe("e2e scenarios", () => {
   });
 
   it("stale approval is rejected after the branch HEAD moves", async () => {
-    w = new World(baseSteps({
-      "release-manager/work": [{ gate: "release", status: "done", summary: "pr text", data: { prTitle: "Add greeting", prBody: "Adds greet.txt." } }],
-    }));
+    w = new World(baseSteps({}));
     await w.start();
     const id = await refineAndLock(w);
     const fin = await w.waitDecision(id, "final_approval", 60_000);
-    await w.ok("POST", `/api/tasks/${id}/approve`);
-    await waitFor("release-manager running", () => w!.calls().some((c) => c.role === "release-manager"));
 
-    // After approval, someone commits on the task branch: HEAD is no longer the reviewed commit.
+    // While the approval card is open, someone commits on the task branch: HEAD is no longer the reviewed
+    // commit. (M4: no agent runs after approval any more, so the move happens before the owner approves.)
     const wt = (await w.task(id)).task.worktreePath;
     fs.writeFileSync(path.join(wt, "sneaky.txt"), "not reviewed\n");
     git(wt, ["add", "sneaky.txt"]);
     git(wt, ["-c", "user.name=Someone", "-c", "user.email=someone@example.test", "commit", "-q", "-m", "unreviewed change"]);
     const moved = git(wt, ["rev-parse", "HEAD"]);
     expect(moved).not.toBe(fin.reviewedSha);
-    w.openGate("release");
+    // M2: an approval naming another commit is refused outright.
+    expect((await w.request("POST", `/api/tasks/${id}/approve`, { decisionId: fin.id, reviewedSha: moved })).status).toBe(409);
+    await w.approve(id); // names the reviewed commit: accepted, but release must still refuse the moved HEAD
 
     const esc = await w.waitDecision(id, "escalation", 30_000);
-    expect(esc.card.title).toBe("Pull request could not be opened");
+    expect(esc.card.title).toBe("Engine error: a side effect failed");
     expect(esc.card.context).toContain(`HEAD ${moved} is not the reviewed commit ${fin.reviewedSha}`);
     const t = await w.task(id);
     expect(t.task.stage).toBe("releasing");
@@ -170,6 +169,6 @@ describe("e2e scenarios", () => {
     expect(w.prCreates()).toHaveLength(0);
     expect(w.ghCalls().filter((c) => c.args[0] === "pr" && c.args[1] !== "list")).toEqual([]);
     // Approving again is refused: the approval is spent and nothing is awaiting approval.
-    expect((await w.request("POST", `/api/tasks/${id}/approve`)).status).toBe(409);
+    expect((await w.request("POST", `/api/tasks/${id}/approve`, { decisionId: fin.id, reviewedSha: fin.reviewedSha })).status).toBe(409);
   });
 });

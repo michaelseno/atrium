@@ -228,6 +228,13 @@ export class World {
     }, timeoutMs);
   }
 
+  /** Approve like the dashboard does (M2): name the open final_approval decision and its reviewed commit. */
+  async approve(id: string): Promise<Json> {
+    const d = (await this.task(id)).decisions.find((x: Json) => x.status === "open" && x.kind === "final_approval");
+    if (!d) throw new Error("no open final_approval decision to approve");
+    return this.ok("POST", `/api/tasks/${id}/approve`, { decisionId: d.id, reviewedSha: d.reviewedSha });
+  }
+
   async createTask(title: string, idea: string): Promise<string> {
     const r = await this.request("POST", "/api/tasks", { projectId: this.projectId, title, idea });
     if (r.status !== 201) throw new Error(`create task -> ${r.status} ${r.text}`);

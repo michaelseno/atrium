@@ -61,6 +61,12 @@ interface DispatchOpts {
   inTx?: (t: Transition) => void;
   /** Outbox row to mark done in the same transaction (feedback of that row's side effects). */
   effectId?: string;
+  /**
+   * Run the side effects after this call returns (still under the task lock) instead of awaiting them:
+   * the approve request must not hang on the network push + PR creation (M4). The outbox row is
+   * already committed, so a crash meanwhile is recovered like any other pending row.
+   */
+  deferEffects?: boolean;
 }
 
 
@@ -348,7 +354,9 @@ export class Engine {
       if (o.effectId) this.repo.finishEffect(o.effectId, "done");
       return applyEffects(t, { ...this.ctx, task, event });
     })();
-    if (row) await this.runEffect(row);
+    if (row && o.deferEffects) {
+      void this.withTaskLock(taskId, () => this.runEffect(row)).catch((e) => this.engineError(`effect ${row.id}`, e));
+    } else if (row) await this.runEffect(row);
     this.wake();
     return t.error ? { ok: false, error: t.error } : { ok: true };
   }
@@ -495,8 +503,14 @@ export class Engine {
     if (d.status !== "open") return { ok: false, error: `decision ${decisionId} is ${d.status}` };
     if (d.kind !== "escalation") return { ok: false, error: "use approve/sendBack for a final_approval decision" };
     const options = (JSON.parse(d.card_json) as Partial<DecisionCard>).options ?? [];
-    const a = answer.trim().toLowerCase();
-    const action = options.find((o) => o.action && (o.action === a || o.label.trim().toLowerCase() === a))?.action;
+    // M5: on an engine-error card (options carry `action`) only an exact action id acts; an option label
+    // or free text never triggers retry/cancel.
+    const actions = options.map((o) => o.action).filter((x): x is NonNullable<typeof x> => !!x);
+    let action: (typeof actions)[number] | undefined;
+    if (actions.length > 0) {
+      action = actions.find((x) => x === answer);
+      if (!action) return { ok: false, error: `answer with one of this card's actions: ${actions.join(", ")}` };
+    }
     if (action === "cancel") return this.cancelTask(d.task_id);
     if (!d.resume_job_json) {
       // Engine escalation for failed side effects: close it and retry them under the task lock.
@@ -551,8 +565,24 @@ export class Engine {
     });
   }
 
-  approve(taskId: string): Promise<DispatchResult> {
-    return this.dispatchLocked(taskId, { type: "owner_approved" }, {});
+  /**
+   * Approve the release (M2). The owner's request names the decision and the commit they reviewed;
+   * both must match the task's open final_approval decision (checked inside the task lock), else the
+   * approval is refused, e.g. when the card was replaced after a send-back while the dialog was open.
+   */
+  approve(taskId: string, b: { decisionId: string; reviewedSha: string }): Promise<DispatchResult> {
+    return this.dispatchLocked(taskId, { type: "owner_approved" }, {
+      deferEffects: true,
+      guard: () => {
+        const open = this.repo.listDecisions({ taskId, status: "open" }).find((d) => d.kind === "final_approval");
+        if (!open) return "no open final_approval decision for this task";
+        if (open.id !== b.decisionId) return `decision ${b.decisionId} is not the open final_approval decision`;
+        if (!open.reviewed_sha || open.reviewed_sha !== b.reviewedSha) {
+          return `reviewed commit ${b.reviewedSha} does not match the decision's reviewed commit ${open.reviewed_sha ?? "(none)"}`;
+        }
+        return null;
+      },
+    });
   }
 
   sendBack(taskId: string, notes: string): Promise<DispatchResult> {

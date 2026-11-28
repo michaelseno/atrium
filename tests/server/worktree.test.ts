@@ -245,6 +245,33 @@ describe("writeSpec", () => {
   });
 });
 
+describe("engine doc writes refuse symlink escapes (M3)", () => {
+  it("writeSpec and commitDoc refuse when docs/ (or a nested dir) is a symlink outside the worktree", async () => {
+    const wt = await wtFor();
+    const outside = path.join(tmp, `outside${n++}`);
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(wt.path, "docs"));
+    await expect(writeSpec(wt.path, "login", "# Spec\n")).rejects.toThrow(/resolves outside the worktree/);
+    await expect(commitDoc(wt.path, "docs/qa/r.md", "# r", "doc")).rejects.toThrow(/resolves outside the worktree/);
+    expect(fs.readdirSync(outside)).toEqual([]); // nothing created through the link (not even docs/product)
+  });
+
+  it("commitDoc refuses a nested symlinked dir and a symlinked target file", async () => {
+    const wt = await wtFor();
+    const outside = path.join(tmp, `outside${n++}`);
+    fs.mkdirSync(outside);
+    fs.mkdirSync(path.join(wt.path, "docs"));
+    fs.symlinkSync(outside, path.join(wt.path, "docs/architecture"));
+    await expect(commitDoc(wt.path, "docs/architecture/d.md", "# d", "doc")).rejects.toThrow(/outside the worktree/);
+    fs.mkdirSync(path.join(wt.path, "docs/qa"));
+    const victim = path.join(outside, "victim.md");
+    fs.writeFileSync(victim, "orig\n");
+    fs.symlinkSync(victim, path.join(wt.path, "docs/qa/r.md"));
+    await expect(commitDoc(wt.path, "docs/qa/r.md", "# r", "doc")).rejects.toThrow(/symlink/);
+    expect(fs.readFileSync(victim, "utf8")).toBe("orig\n");
+  });
+});
+
 describe("fix round 1", () => {
   it("re-runs setup on retry after a failed setup", async () => {
     const { project } = mkProject();

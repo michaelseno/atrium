@@ -162,7 +162,8 @@ describe("Inbox final approval card", () => {
     expect(within(dlg).getByText(/atrium\/dark-mode/)).toBeTruthy();
     expect(within(dlg).getByText("abc1234")).toBeTruthy();
     await userEvent.click(within(dlg).getByRole("button", { name: /approve and open pr/i }));
-    expect(api.approve).toHaveBeenCalledWith("t1");
+    // M2: the approval names the decision and the reviewed commit.
+    expect(api.approve).toHaveBeenCalledWith("t1", { decisionId: "d3", reviewedSha: "abc1234def" });
 
     const back = screen.getByRole("button", { name: /^send back/i }) as HTMLButtonElement;
     expect(back.disabled).toBe(true);
@@ -171,6 +172,28 @@ describe("Inbox final approval card", () => {
     await userEvent.type(screen.getByLabelText(/notes for the team/i), "fix the contrast");
     await userEvent.click(back);
     expect(api.sendBack).toHaveBeenCalledWith("t1", "fix the contrast");
+  });
+});
+
+describe("Final approval shows the PR text before approving (M4)", () => {
+  it("renders the PR title and body (inert markdown) on the card and names the title in the dialog", async () => {
+    vi.mocked(api.listOpenDecisions).mockResolvedValue([{
+      ...finalApproval,
+      card: { summaryMarkdown: "## Release", prTitle: "feat: dark mode toggle", prBody: "Adds a toggle.\n\n<img src=x onerror=alert(1)>" },
+    }]);
+    const { container } = renderInbox();
+    const pr = await screen.findByRole("region", { name: "Pull request text" });
+    expect(within(pr).getByRole("heading", { name: "Pull request: feat: dark mode toggle" })).toBeTruthy();
+    expect(within(pr).getByText("Adds a toggle.")).toBeTruthy();
+    expect(container.querySelector("img")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /^approve/i }));
+    const dlg = screen.getByRole("dialog");
+    expect(await within(dlg).findByText("feat: dark mode toggle")).toBeTruthy();
+  });
+  it("says the task title is used when no PR text was provided", async () => {
+    vi.mocked(api.listOpenDecisions).mockResolvedValue([finalApproval]);
+    renderInbox();
+    expect(await screen.findByText(/no pull request text was provided/i)).toBeTruthy();
   });
 });
 
