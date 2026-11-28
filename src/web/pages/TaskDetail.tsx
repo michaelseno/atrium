@@ -63,7 +63,7 @@ export function TaskDetail() {
               {open.length > 0 && (
                 <section aria-label="Open decisions">
                   {open.map((d) => (
-                    <DecisionCard key={d.id} decision={{ ...d, taskTitle: task.title }} branch={task.branch} onDone={detail.reload} />
+                    <DecisionCard key={d.id} decision={{ ...d, taskTitle: task.title }} onDone={detail.reload} />
                   ))}
                 </section>
               )}

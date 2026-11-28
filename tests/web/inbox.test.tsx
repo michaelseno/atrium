@@ -54,7 +54,6 @@ const renderInbox = () => render(<MemoryRouter><Inbox /></MemoryRouter>);
 
 beforeEach(() => {
   vi.resetAllMocks();
-  vi.mocked(api.listTasks).mockResolvedValue([task]);
   vi.mocked(api.getTask).mockResolvedValue(taskDetail("atrium/dark-mode"));
 });
 
@@ -225,6 +224,7 @@ describe("landing redirect", () => {
     vi.mocked(api.listRunners).mockResolvedValue([]);
     vi.mocked(api.getActivity).mockRejectedValue(new Error("x"));
     vi.mocked(api.listProjects).mockResolvedValue([]);
+    vi.mocked(api.listTasks).mockResolvedValue([]);
   });
 
   it("lands on the Inbox when decisions are open", async () => {

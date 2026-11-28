@@ -35,9 +35,9 @@ function asEscalation(card: unknown): api.EscalationCard {
   };
 }
 
-export function DecisionCard({ decision, branch, onDone }: { decision: Open; branch?: string | null; onDone?: () => void }) {
+export function DecisionCard({ decision, onDone }: { decision: Open; onDone?: () => void }) {
   return decision.kind === "final_approval"
-    ? <FinalApproval decision={decision} branch={branch} onDone={onDone} />
+    ? <FinalApproval decision={decision} onDone={onDone} />
     : <Escalation decision={decision} onDone={onDone} />;
 }
 
@@ -120,7 +120,7 @@ function Escalation({ decision, onDone }: { decision: Open; onDone?: () => void 
   );
 }
 
-function FinalApproval({ decision, onDone }: { decision: Open; branch?: string | null; onDone?: () => void }) {
+function FinalApproval({ decision, onDone }: { decision: Open; onDone?: () => void }) {
   const summary = String((decision.card as { summaryMarkdown?: unknown } | null)?.summaryMarkdown ?? "");
   const { busy, error, run } = useAction();
   const [confirm, setConfirm] = useState(false);
@@ -163,6 +163,7 @@ function ApproveDialog({ decision, busy, onClose, onApprove }: { decision: Open;
   const [state, setState] = useState<{ status: "loading" } | { status: "error"; message: string } | { status: "ready"; title: string; branch: string | null }>({ status: "loading" });
   useEffect(() => {
     let live = true;
+    setState({ status: "loading" });
     api.getTask(decision.taskId).then(
       (d) => { if (live) setState({ status: "ready", title: d.task.title, branch: d.task.branch }); },
       (e: unknown) => { if (live) setState({ status: "error", message: e instanceof Error ? e.message : String(e) }); },
