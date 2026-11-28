@@ -11,7 +11,7 @@
  */
 import type { Repo } from "../db/repo";
 import type { EventBus } from "../events/bus";
-import type { AgentResult, JobRow, PendingEffectRow, Role, TaskRow } from "../domain/types";
+import type { AgentResult, DecisionCard, JobRow, JobSpec, PendingEffectRow, Role, TaskRow } from "../domain/types";
 import type { Runner, RunOutcome } from "../runners/types";
 import { nextBackoff } from "../runners/limits";
 import { loadAgents, type AgentDef } from "../agents/loader";
@@ -22,7 +22,7 @@ import { loadPipeline, type PipelineDef } from "../pipelines/schema";
 import { loadSettings, policyVersion, resolvePaths } from "../config";
 import { transition, type EngineEvent, type Transition } from "./machine";
 import {
-  applyEffects, attemptOf, isCrash, jobRef, loadTaskState,
+  applyEffects, attemptOf, engineErrorCard, isCrash, jobRef, loadTaskState, stripId,
   type CommitFn, type EffectsCtx, type Feedback, type VerifyFn,
 } from "./effects";
 import { executeSideEffects } from "./sideEffects";
@@ -50,6 +50,9 @@ export interface EngineOptions {
 }
 
 export type DispatchResult = { ok: true } | { ok: false; error: string };
+
+/** recover() re-queues an interrupted job at most this many times, then escalates. */
+const MAX_RECOVERIES = 3;
 
 interface DispatchOpts {
   /** Runs inside the critical section before the transition; a string drops the event with that reason. */
@@ -110,6 +113,7 @@ export class Engine {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     await Promise.allSettled([...this.active.values()].map((a) => a.promise));
+    await Promise.allSettled([...this.locks.values()]);
   }
 
   private wake(): void {
@@ -130,10 +134,15 @@ export class Engine {
     this.repo.db.transaction(() => {
       for (const j of this.repo.listJobs({ status: "running" })) {
         if (this.active.has(j.id)) continue; // our own live run
-        this.repo.updateJob(j.id, { status: "queued", attempts: j.attempts + 1, runId: null });
         for (const r of this.repo.listRuns(j.id)) {
           if (r.status === "running") this.repo.updateRun(r.id, { status: "interrupted", endedAt: at });
         }
+        if (j.attempts >= MAX_RECOVERIES) {
+          // Interrupted again and again: stop retrying and ask the owner.
+          this.failAndEscalate(j, `${j.role}/${j.mode}`, `job was interrupted ${j.attempts + 1} times (crash or restart mid-run)`);
+          continue;
+        }
+        this.repo.updateJob(j.id, { status: "queued", attempts: j.attempts + 1, runId: null });
         this.bus.append(j.task_id, "job_recovered", { jobId: j.id, role: j.role, attempts: j.attempts + 1 });
       }
     })();
@@ -214,7 +223,15 @@ export class Engine {
       return r;
     })();
     const promise = this.execute(job, run.id, def)
-      .catch((e) => this.engineError(`job ${job.id}`, e))
+      .catch((e) => {
+        this.engineError(`job ${job.id}`, e);
+        if (isCrash(e)) return; // simulated process death: a dead process writes nothing
+        // The result could not be applied (the transaction rolled back): don't leave the job running.
+        try {
+          this.repo.updateRun(run.id, { status: "error", endedAt: this.now().toISOString() });
+          this.failAndEscalate(job, `${job.role}/${job.mode}`, (e as Error)?.message ?? String(e));
+        } catch (e2) { this.engineError(`escalating job ${job.id}`, e2); }
+      })
       .finally(() => { this.active.delete(job.id); this.wake(); });
     this.active.set(job.id, { taskId: job.task_id!, promise });
     return promise;
@@ -343,6 +360,8 @@ export class Engine {
         this.repo.finishEffect(row.id, "failed", msg);
         this.repo.updateTask(row.task_id, { warning: `side effect failed: ${msg}` });
         this.bus.append(row.task_id, "effect_failed", { effectId: row.id, error: msg });
+        // No resume job: answering this decision retries the failed side effects.
+        this.openEscalation(row.task_id, engineErrorCard("a side effect failed", msg), null);
       })();
       return;
     }
@@ -357,12 +376,27 @@ export class Engine {
       this.repo.finishEffect(row.id, "done");
       this.supersede(f.supersede ?? []);
       if (f.resetStep) this.repo.updateSubtask(f.resetStep.subtaskId, { stepIndex: f.resetStep.stepIndex });
-      if (this.repo.listDecisions({ taskId: row.task_id, status: "open" }).length > 0) {
-        this.bus.append(row.task_id, "warning", { message: "a decision is already open; escalation not raised", card: f.card.title });
-        return;
-      }
-      const d = this.repo.insertDecision({ taskId: row.task_id, subtaskId: f.subtaskId ?? null, kind: "escalation", card: f.card, resumeJob: f.resumeJob });
-      this.bus.append(row.task_id, "decision_opened", { decisionId: d.id, kind: "escalation" });
+      this.openEscalation(row.task_id, f.card, f.resumeJob, f.subtaskId);
+    })();
+  }
+
+  /** Open an escalation decision unless one is already open (one card at a time). Call inside a transaction. */
+  private openEscalation(taskId: string, card: DecisionCard, resumeJob: JobSpec | null, subtaskId?: string): void {
+    if (this.repo.listDecisions({ taskId, status: "open" }).length > 0) {
+      this.bus.append(taskId, "warning", { message: "a decision is already open; escalation not raised", card: card.title });
+      return;
+    }
+    const d = this.repo.insertDecision({ taskId, subtaskId: subtaskId ?? resumeJob?.subtaskId ?? null, kind: "escalation", card, resumeJob });
+    this.bus.append(taskId, "decision_opened", { decisionId: d.id, kind: "escalation" });
+  }
+
+  /** Engine-side failure of a job: mark it failed and escalate with a template card resuming the job. */
+  private failAndEscalate(job: JobRow, what: string, error: string): void {
+    if (!job.task_id) return;
+    this.repo.db.transaction(() => {
+      this.repo.updateJob(job.id, { status: "failed", runId: null, finishedAt: this.now().toISOString() });
+      this.bus.append(job.task_id, "job_failed", { jobId: job.id, role: job.role, error });
+      this.openEscalation(job.task_id!, engineErrorCard(what, error), stripId(jobRef(job)));
     })();
   }
 
@@ -425,9 +459,40 @@ export class Engine {
     if (!d) return { ok: false, error: `decision not found: ${decisionId}` };
     if (d.status !== "open") return { ok: false, error: `decision ${decisionId} is ${d.status}` };
     if (d.kind !== "escalation") return { ok: false, error: "use approve/sendBack for a final_approval decision" };
+    if (!d.resume_job_json) {
+      // Engine escalation for failed side effects: close it here and retry them (the machine has no job to resume).
+      this.repo.db.transaction(() => {
+        this.repo.updateDecision(decisionId, { status: "answered", answer: { answer }, answeredAt: this.now().toISOString() });
+        this.repo.insertMessage({ taskId: d.task_id, kind: "owner_answer", fromRole: "owner", body: answer });
+        this.bus.append(d.task_id, "decision_answered", { decisionId, event: "owner_answered" });
+      })();
+      await this.retryEffects(d.task_id);
+      return { ok: true };
+    }
     const ev: EngineEvent = { type: "owner_answered", decisionId, answer };
     if (d.resume_job_json) ev.resumeJob = JSON.parse(d.resume_job_json);
     return this.dispatchLocked(d.task_id, ev, {});
+  }
+
+  /** Cancel a task: stage `cancelled`, open decisions closed, queued/waiting jobs dropped. Branch and worktree are kept. */
+  cancelTask(taskId: string): Promise<DispatchResult> {
+    return this.withTaskLock(taskId, async () => {
+      const t = this.repo.getTask(taskId);
+      if (!t) return { ok: false, error: `task not found: ${taskId}` };
+      if (t.stage === "pr_opened" || t.stage === "cancelled") return { ok: false, error: `task is ${t.stage}` };
+      const at = this.now().toISOString();
+      this.repo.db.transaction(() => {
+        for (const d of this.repo.listDecisions({ taskId, status: "open" })) {
+          this.repo.updateDecision(d.id, { status: "answered", answer: { cancelled: true }, answeredAt: at });
+        }
+        for (const j of [...this.repo.listJobs({ taskId, status: "queued" }), ...this.repo.listJobs({ taskId, status: "waiting_runner" })]) {
+          this.repo.updateJob(j.id, { status: "failed", waitReason: "cancelled", finishedAt: at });
+        }
+        this.repo.updateTask(taskId, { stage: "cancelled" });
+        this.bus.append(taskId, "stage_changed", { from: t.stage, to: "cancelled" });
+      })();
+      return { ok: true } as DispatchResult;
+    });
   }
 
   approve(taskId: string): Promise<DispatchResult> {

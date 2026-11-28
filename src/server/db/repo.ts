@@ -194,6 +194,10 @@ export class Repo {
     return this.db.prepare("SELECT * FROM pending_effects WHERE (@a IS NULL OR status = @a) AND (@b IS NULL OR task_id = @b) ORDER BY id")
       .all({ a: f.status ?? null, b: f.taskId ?? null }) as PendingEffectRow[];
   }
+  /** Persist progress inside a pending row (chosen file date, a blocked-commit outcome) so a re-run reuses it. */
+  updateEffectPayload(id: string, payload: unknown): void {
+    this.db.prepare("UPDATE pending_effects SET payload_json = ? WHERE id = ?").run(json(payload), id);
+  }
   finishEffect(id: string, status: "done" | "failed", error?: string): void {
     this.db.prepare("UPDATE pending_effects SET status = ?, error = ?, finished_at = ? WHERE id = ?").run(status, error ?? null, now(), id);
   }

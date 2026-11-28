@@ -35,7 +35,7 @@ export interface EffectsCtx {
   runnerFor: (role: JobSpec["role"]) => string;
   pipelineFor: (task: TaskRow) => PipelineDef;
   /** Test-only fault injection: called at named points; throwing SimulatedCrash there "kills" the process. */
-  fault?: (point: "after_commit") => void;
+  fault?: (point: "after_commit" | "after_commit_blocked") => void;
 }
 
 /** Thrown by fault injection to simulate the process dying: never caught as an ordinary failure. */
@@ -44,14 +44,30 @@ export class SimulatedCrash extends Error {
 }
 export const isCrash = (e: unknown): boolean => e instanceof SimulatedCrash;
 
+/** Template decision card for engine-side failures (no coordinator run needed). */
+export function engineErrorCard(what: string, error: string): DecisionCard {
+  return {
+    title: `Engine error: ${what}`,
+    context: error,
+    options: [
+      { label: "Retry", tradeoffs: "Runs the failed step again once you have fixed the cause." },
+      { label: "Cancel task", tradeoffs: "Stops the task; its branch and worktree are kept." },
+    ],
+    recommendation: "Check the error; retry if the cause was transient or is fixed, otherwise cancel the task.",
+  };
+}
+
 /** Side effects of one applied Transition, persisted in `pending_effects.payload_json`. */
 export interface SideEffects {
   ensureWorktree?: true;
   writeSpec?: true;
+  /** ISO time chosen on the first attempt; names the spec file so a re-run targets the same path. */
+  specDate?: string;
   snapshot?: "planning" | "final_review";
   docs?: { kind: "design" | "ui" | "qa"; markdown: string }[];
   /** `jobId` is the dev job whose work is committed; `followUpJobIds` are the jobs enqueued after it. */
-  commit?: { subtaskId: string; message: string; jobId: string; followUpJobIds: string[] };
+  /** `blocked`: paths a first attempt reverted, recorded before feedback so a crash cannot lose the finding. */
+  commit?: { subtaskId: string; message: string; jobId: string; followUpJobIds: string[]; blocked?: string[] };
   verify?: { subtaskId?: string };
   openPr?: { prTitle: string; prBody: string; jobId: string | null };
 }

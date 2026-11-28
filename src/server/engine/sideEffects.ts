@@ -49,12 +49,14 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
     const wt = requireWorktree(task);
     const slug = slugOf(task.title);
     const md = task.spec_md ?? `# ${task.title}\n\n${task.idea}\n`;
-    // writeSpec dates the file with the real clock; mirror it for the idempotency check.
-    const rel = `docs/product/${dateOf(new Date())}-${slug}-spec.md`;
+    // The file date is chosen once (engine clock) and persisted, so a re-run targets the same path.
+    if (!fx.specDate) { fx.specDate = ctx.now().toISOString(); repo.updateEffectPayload(row.id, fx); }
+    const date = new Date(fx.specDate);
+    const rel = `docs/product/${dateOf(date)}-${slug}-spec.md`;
     if (await alreadyCommitted(wt, rel, md)) {
       bus.append(taskId, "spec_written", { path: rel, reused: true });
     } else {
-      const written = await writeSpec(wt, slug, md);
+      const written = await writeSpec(wt, slug, md, date);
       bus.append(taskId, "spec_written", { path: written });
     }
     repo.updateTask(taskId, { specPath: rel });
@@ -86,7 +88,7 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
   }
 
   if (fx.commit) {
-    const fb = await commitStep(fx.commit, ctx, taskId);
+    const fb = await commitStep(fx.commit, ctx, taskId, (blocked) => { fx.commit!.blocked = blocked; repo.updateEffectPayload(row.id, fx); });
     if (fb) return fb;
   }
 
@@ -129,10 +131,13 @@ export async function executeSideEffects(row: PendingEffectRow, ctx: EffectsCtx)
   return null;
 }
 
-async function commitStep(c: NonNullable<SideEffects["commit"]>, ctx: EffectsCtx, taskId: string): Promise<Feedback | null> {
+async function commitStep(
+  c: NonNullable<SideEffects["commit"]>, ctx: EffectsCtx, taskId: string, recordBlocked: (paths: string[]) => void,
+): Promise<Feedback | null> {
   const { repo, bus } = ctx;
   const job = repo.getJob(c.jobId);
   if (job?.commit_sha) return null; // already committed for this job (recovered run)
+  if (c.blocked?.length) return blockedFeedback(c, ctx, c.blocked, job); // a re-run after the revert: same finding
   const task = repo.getTask(taskId)!;
   const project = toProject(repo.getProject(task.project_id)!);
   const wt = requireWorktree(task);
@@ -178,7 +183,16 @@ async function commitStep(c: NonNullable<SideEffects["commit"]>, ctx: EffectsCtx
     bus.append(taskId, "commit_empty", { jobId: c.jobId, subtaskId: c.subtaskId });
     return null;
   }
+  recordBlocked(r.blocked);
   bus.append(taskId, "commit_blocked", { jobId: c.jobId, subtaskId: c.subtaskId, paths: r.blocked });
+  ctx.fault?.("after_commit_blocked");
+  return blockedFeedback(c, ctx, r.blocked, job);
+}
+
+function blockedFeedback(c: NonNullable<SideEffects["commit"]>, ctx: EffectsCtx, blocked: string[], job: JobRow | undefined): Feedback {
+  const { repo } = ctx;
+  const devJob: JobSpec | undefined = job ? stripId(jobRef(job)) : undefined;
+  const r = { blocked };
   const followUp = c.followUpJobIds.map((id) => repo.getJob(id)).find((j): j is JobRow => !!j);
   const finding = { severity: "blocker" as const, message: `commit blocked: changes to denied paths were reverted: ${r.blocked.join(", ")}`, file: r.blocked[0] };
   if (followUp) {

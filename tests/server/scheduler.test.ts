@@ -350,6 +350,117 @@ describe("Engine", () => {
     expect(repo.getTask(task.id)!.stage).toBe("pr_opened");
   }, 60_000);
 
+  describe("engine errors escalate instead of wedging the task", () => {
+    it("a result that cannot be applied fails the job and opens a template escalation; retry resumes it", async () => {
+      const { repo, engine } = setup(happy({}, [S1]));
+      const { project } = mkProject(repo);
+      const task = await engine.createTask({ projectId: project.id, title: "Wedge", idea: "i" });
+      await engine.runUntilIdle();
+      await engine.lock(task.id);
+      const real = repo.insertSubtask.bind(repo);
+      let broken = true;
+      repo.insertSubtask = (i) => { if (broken) throw new Error("disk I/O error"); return real(i); };
+      await engine.runUntilIdle();
+      const arch = repo.listJobs({ taskId: task.id }).find((j) => j.role === "architect")!;
+      expect(arch.status).toBe("failed");
+      expect(repo.listSubtasks(task.id)).toHaveLength(0); // the apply transaction rolled back
+      const [d] = repo.listDecisions({ taskId: task.id, status: "open" });
+      const card = JSON.parse(d!.card_json);
+      expect(card.title).toBe("Engine error: architect/work");
+      expect(card.context).toContain("disk I/O error");
+      expect(card.options.map((o: { label: string }) => o.label)).toEqual(["Retry", "Cancel task"]);
+      expect(JSON.parse(d!.resume_job_json!)).toMatchObject({ role: "architect", mode: "work" });
+      expect(types(repo, task.id).some((e) => e.type === "job_failed")).toBe(true);
+
+      broken = false;
+      expect((await engine.answerDecision(d!.id, "Retry")).ok).toBe(true);
+      await engine.runUntilIdle();
+      expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+    }, 60_000);
+
+    it("recover() escalates a job interrupted 3 times instead of re-queueing it forever", async () => {
+      const { repo, engine } = setup(happy({}, [S1]));
+      const { project } = mkProject(repo);
+      const task = await engine.createTask({ projectId: project.id, title: "Loop", idea: "i" });
+      await engine.runUntilIdle();
+      const again = repo.insertJob({ taskId: task.id, role: "po", mode: "refine", input: {}, runner: "claude-cli" });
+      repo.updateJob(again.id, { status: "running", attempts: 2 });
+      await engine.recover();
+      expect(repo.getJob(again.id)).toMatchObject({ status: "queued", attempts: 3 });
+      repo.updateJob(again.id, { status: "running" });
+      await engine.recover();
+      expect(repo.getJob(again.id)!.status).toBe("failed");
+      const [d] = repo.listDecisions({ taskId: task.id, status: "open" });
+      expect(JSON.parse(d!.card_json).title).toBe("Engine error: po/refine");
+      expect(JSON.parse(d!.card_json).context).toMatch(/interrupted 4 times/);
+      expect(JSON.parse(d!.resume_job_json!)).toMatchObject({ role: "po", mode: "refine" });
+    });
+
+    it("a failed side effect (worktree creation) opens an escalation; answering retries it", async () => {
+      const { repo, engine } = setup(happy({}, [S1]));
+      const { project, owner } = mkProject(repo);
+      const task = await engine.createTask({ projectId: project.id, title: "No worktree", idea: "i" });
+      await engine.runUntilIdle();
+      fs.renameSync(path.join(owner, ".git"), path.join(owner, ".git-away"));
+      await engine.lock(task.id);
+      await engine.runUntilIdle();
+      expect(repo.listEffects({ taskId: task.id, status: "failed" })).toHaveLength(1);
+      const [d] = repo.listDecisions({ taskId: task.id, status: "open" });
+      expect(JSON.parse(d!.card_json).title).toBe("Engine error: a side effect failed");
+      expect(d!.resume_job_json).toBeNull();
+      expect(repo.listRuns(repo.listJobs({ taskId: task.id }).find((j) => j.role === "architect")!.id)).toHaveLength(0);
+
+      fs.renameSync(path.join(owner, ".git-away"), path.join(owner, ".git"));
+      expect((await engine.answerDecision(d!.id, "Retry")).ok).toBe(true);
+      expect(repo.getDecision(d!.id)!.status).toBe("answered");
+      expect(repo.listEffects({ taskId: task.id, status: "failed" })).toHaveLength(0);
+      await engine.runUntilIdle();
+      expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+    }, 60_000);
+
+    it("cancelTask closes decisions and drops queued jobs", async () => {
+      const { repo, engine } = setup(happy({ "dev-backend/work": () => ok({ status: "blocked", summary: "stuck" }) }, [S1]));
+      const { project } = mkProject(repo);
+      const task = await engine.createTask({ projectId: project.id, title: "Cancel", idea: "i" });
+      await engine.runUntilIdle();
+      await engine.lock(task.id);
+      await engine.runUntilIdle();
+      expect(repo.listDecisions({ taskId: task.id, status: "open" })).toHaveLength(1);
+      expect((await engine.cancelTask(task.id)).ok).toBe(true);
+      expect(repo.getTask(task.id)!.stage).toBe("cancelled");
+      expect(repo.listDecisions({ taskId: task.id, status: "open" })).toHaveLength(0);
+      expect(repo.listJobs({ taskId: task.id, status: "queued" })).toHaveLength(0);
+    }, 60_000);
+  });
+
+  it("a crash after a blocked commit's revert keeps the blocker finding (recorded in the outbox)", async () => {
+    let crash = true;
+    let devRuns = 0; // shared by both engines' runners
+    const script = happy({
+      "dev-backend/work": (c) => {
+        fs.writeFileSync(path.join(c.cwd, ++devRuns === 1 ? ".env" : "ok.txt"), "x\n");
+        return done();
+      },
+    }, [S1]);
+    const a = setup(script, { fault: (p) => { if (p === "after_commit_blocked" && crash) { crash = false; throw new SimulatedCrash(p); } } });
+    const { project } = mkProject(a.repo);
+    const task = await a.engine.createTask({ projectId: project.id, title: "Blocked crash", idea: "i" });
+    await a.engine.runUntilIdle();
+    await a.engine.lock(task.id);
+    await a.engine.runUntilIdle();
+    const pending = a.repo.listEffects({ taskId: task.id, status: "pending" });
+    expect(pending).toHaveLength(1);
+    expect(JSON.parse(pending[0]!.payload_json).commit.blocked).toEqual([".env"]);
+    await a.engine.stop();
+    const b = setup(script, { repo: a.repo, dataDir: a.dataDir });
+    await b.engine.recover();
+    await b.engine.runUntilIdle();
+    const devJobs = b.repo.listJobs({ taskId: task.id }).filter((j) => j.role === "dev-backend");
+    expect(devJobs).toHaveLength(2);
+    expect(JSON.parse(devJobs[1]!.input_json).findings[0]).toMatchObject({ severity: "blocker", file: ".env" });
+    expect(b.repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+  }, 60_000);
+
   describe("crash injection on the effects outbox", () => {
     /** GitHub fake with shared state across the "dead" and the rebooted engine. */
     function ghWorld(crashAt: "none" | "after_push" | "after_create") {
