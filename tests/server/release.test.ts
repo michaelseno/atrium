@@ -16,7 +16,7 @@ const BRANCH = "feature/atrium-login";
 const URL = "https://github.com/me/app/pull/7";
 let n = 0;
 
-interface Opts { stage?: string; approve?: unknown; noDecision?: boolean; githubRepo?: string | null; branch?: string }
+interface Opts { defaultBranch?: string; foreignProject?: boolean; stage?: string; approve?: unknown; noDecision?: boolean; githubRepo?: string | null; branch?: string }
 
 function setup(opts: Opts = {}) {
   const base = path.join(tmp, `p${n++}`);
@@ -31,13 +31,13 @@ function setup(opts: Opts = {}) {
   fs.writeFileSync(path.join(owner, "a.txt"), "a\n");
   g(owner, "add", "-A"); g(owner, "commit", "-q", "-m", "init"); g(owner, "push", "-q", "-u", "origin", "main");
   const branch = opts.branch ?? BRANCH;
-  g(owner, "worktree", "add", "-q", "-b", opts.branch === "main" ? "tmp-wt" : branch, wt, "main");
+  g(owner, "worktree", "add", "-q", "-b", /^(main|feature\/atrium-x:main|-.*)$/.test(branch) || branch.includes("..") ? "tmp-wt" : branch, wt, "main");
   fs.writeFileSync(path.join(wt, "b.txt"), "b\n");
   g(wt, "add", "-A"); g(wt, "commit", "-q", "-m", "work");
 
   const repo = new Repo(openDb(":memory:"));
   const pr = repo.insertProject({ name: "app", path: owner, githubRepo: opts.githubRepo === undefined ? "me/app" : opts.githubRepo,
-    settings: { commands: { test: "true" }, deniedPaths: [], defaultBranch: "main" } });
+    settings: { commands: { test: "true" }, deniedPaths: [], defaultBranch: opts.defaultBranch ?? "main" } });
   const t = repo.insertTask({ projectId: pr.id, title: "T", idea: "i", pipelineId: "p", pipelineVersion: 1 });
   repo.updateTask(t.id, { stage: (opts.stage ?? "releasing") as never, branch, worktreePath: wt });
   if (!opts.noDecision) {
@@ -87,7 +87,7 @@ describe("openPullRequest", () => {
     expect(g(s.origin, "rev-parse", `refs/heads/${s.branch}`).trim()).toBe(g(s.task.worktree_path!, "rev-parse", "HEAD").trim());
     const create = f.calls.find((c) => c[1] === "create")!;
     expect(create.slice(0, 2)).toEqual(["pr", "create"]);
-    expect(create).toEqual(expect.arrayContaining(["-R", "me/app", "--base", "main", "--head", s.branch, "--title", "Add login"]));
+    expect(create).toEqual(expect.arrayContaining(["-R", "me/app", "--base", "main", "--head", s.branch, `--title=Add login`]));
     expect(create).toContain("--body-file");
     expect(create).not.toContain("--body");
     expect(f.body()).toBe(`Body text\n\n${PR_FOOTER}\n`);
@@ -124,7 +124,7 @@ describe("openPullRequest", () => {
   });
 
   it("rejects malformed repo and non-atrium branches before running anything", async () => {
-    const cases: Opts[] = [{ githubRepo: "me/app; rm -rf" }, { githubRepo: "-x/y z" }, { branch: "main" }, { branch: "feature/other" }];
+    const cases: Opts[] = [{ githubRepo: "me/app; rm -rf" }, { githubRepo: "-x/y z" }, { branch: "main" }, { branch: "feature/other" }, { branch: "feature/atrium-x:main" }, { branch: "feature/atrium-a..b" }, { branch: "-feature/atrium-x" }, { defaultBranch: "--evil" }, { defaultBranch: "a..b" }, { defaultBranch: "main x" }];
     for (const o of cases) {
       const s = setup(o); const f = fakeGh();
       await expect(openPullRequest(s.repo, s.project, s.task, prArgs, f.gh)).rejects.toThrow();
@@ -148,5 +148,25 @@ describe("openPullRequest", () => {
   it("throws if gh output has no PR URL", async () => {
     const s = setup(); const f = fakeGh("[]", "created something");
     await expect(openPullRequest(s.repo, s.project, s.task, prArgs, f.gh)).rejects.toThrow(/URL/);
+  });
+
+  it("refuses a task from a different project", async () => {
+    const s = setup(); const other = setup(); const f = fakeGh();
+    await expect(openPullRequest(s.repo, other.project, s.task, prArgs, f.gh)).rejects.toThrow(/project/i);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("rejects empty or multiline titles", async () => {
+    for (const prTitle of ["", "  ", "a\nb"]) {
+      const s = setup(); const f = fakeGh();
+      await expect(openPullRequest(s.repo, s.project, s.task, { prTitle, prBody: "b" }, f.gh)).rejects.toThrow(/title/i);
+      expect(f.calls).toHaveLength(0);
+    }
+  });
+
+  it("does not duplicate the footer; ignores non-PR urls in existing list", async () => {
+    const s = setup(); const f = fakeGh(JSON.stringify([{ url: "javascript:x" }]));
+    await openPullRequest(s.repo, s.project, s.task, { prTitle: "t", prBody: `B\n\n${PR_FOOTER}` }, f.gh);
+    expect(f.body()).toBe(`B\n\n${PR_FOOTER}\n`);
   });
 });
