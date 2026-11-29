@@ -38,12 +38,21 @@ Role-specific \`data\` (required when status is \`done\`, except in mode \`answe
 - release-manager: \`{ "prTitle": "...", "prBody": "..." }\`
 - all other roles: omit \`data\` or leave it empty.`;
 
+/** One chat attachment as the prompt shows it: always the absolute path; `text` only when inlined (po). */
+export interface PromptAttachment {
+  name: string; kind: 'text' | 'image' | 'pdf'; sizeBytes: number; path: string;
+  /** Inlined text (already bounded); `truncated` adds the read-the-full-file marker. */
+  text?: string; truncated?: boolean; missing?: boolean;
+}
+
 export interface PromptCtx {
   job: JobSpec;
   task: TaskRow;
   subtask?: SubtaskRow;
   snapshotSummary: string;
   messages: MessageRow[];
+  /** Attachments by message id (only messages in `messages` are rendered). */
+  attachments?: Map<string, PromptAttachment[]>;
   /**
    * N1: the repository's CLAUDE.md / AGENTS.md text (already bounded by the caller), or null when the
    * repository has none. Since runs load no setting sources, this section is the only way agents see it.
@@ -98,8 +107,8 @@ export function buildPrompt(def: AgentDef, ctx: PromptCtx): { system: string; us
 
   const answers = ctx.messages.filter((m) => m.kind === 'answer');
   const other = ctx.messages.filter((m) => !answers.includes(m));
-  if (answers.length) parts.push('## Answers to your earlier questions\n' + fence(answers.map(fmtMsg).join('\n')));
-  if (other.length) parts.push('## Other messages\n' + fence(other.map(fmtMsg).join('\n')));
+  if (answers.length) parts.push('## Answers to your earlier questions\n' + fence(answers.map((m) => fmtMsg(m, ctx.attachments)).join('\n')));
+  if (other.length) parts.push('## Other messages\n' + fence(other.map((m) => fmtMsg(m, ctx.attachments)).join('\n')));
 
   const rest = Object.fromEntries(Object.entries(input).filter(([k]) => !FINDING_KEYS.has(k)));
   if (Object.keys(rest).length) parts.push(`## Job input\n${fence(JSON.stringify(rest, null, 2))}`);
@@ -121,9 +130,23 @@ function fmtFinding(f: Finding): string {
   return `- [${f.severity ?? 'minor'}] ${f.message}${f.file ? ` (file: ${f.file})` : ''}`;
 }
 
-function fmtMsg(m: MessageRow): string {
+function fmtMsg(m: MessageRow, attachments?: Map<string, PromptAttachment[]>): string {
   const who = m.from_role ? `[${m.from_role}${m.to_role ? ` -> ${m.to_role}` : ''}] ` : '';
-  return `- ${who}${m.body}`;
+  const lines = [`- ${who}${m.body}`];
+  for (const a of attachments?.get(m.id) ?? []) {
+    lines.push(`  attachment: ${JSON.stringify(a.name)} (${a.kind}, ${fmtSize(a.sizeBytes)}) path: ${a.path}`);
+    if (a.missing) lines.push('    (file is no longer on disk)');
+    else if (a.text !== undefined) {
+      lines.push('    content (UTF-8 text):', ...a.text.split('\n').map((l) => `    | ${l}`));
+      if (a.truncated) lines.push(`    …[truncated; read the full file at ${a.path}]`);
+    } else if (a.kind === 'text') lines.push(`    (not inlined; read the file at ${a.path})`);
+    else lines.push('    (use the Read tool on this path)');
+  }
+  return lines.join('\n');
+}
+
+function fmtSize(n: number): string {
+  return n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1024 / 1024).toFixed(1)} MiB`;
 }
 
 function safeJson(s: string): unknown {

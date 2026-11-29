@@ -32,6 +32,9 @@ import { agentActivity, checkGuardrails, type AgentActivity } from "./usage";
 export { agentActivity, checkGuardrails } from "./usage";
 export type { AgentActivity, GuardrailResult, WaitReason } from "./usage";
 
+/** Thrown inside the owner-message transaction to roll it back when an attachment cannot be claimed. */
+class AttachmentClaimError extends Error {}
+
 export interface EngineOptions {
   repo: Repo;
   bus: EventBus;
@@ -323,7 +326,7 @@ export class Engine {
   private async invokeRunner(job: JobRow, def: AgentDef | undefined, signal: AbortSignal): Promise<RunOutcome> {
     try {
       if (!def) return { kind: "error", message: `no agent definition for role ${job.role}`, raw: "" };
-      const req = buildRunRequest(this.repo, job, def);
+      const req = buildRunRequest(this.repo, job, def, this.opts.dataDir);
       if ("error" in req) return { kind: "error", message: req.error, raw: "" };
       return await this.runner.run({ ...req, signal });
     } catch (e) {
@@ -482,10 +485,25 @@ export class Engine {
     return this.repo.getTask(task.id)!;
   }
 
-  ownerMessage(taskId: string, text: string): Promise<DispatchResult> {
-    return this.dispatchLocked(taskId, { type: "owner_message", text }, {
-      inTx: (t) => { if (!t.error) this.repo.insertMessage({ taskId, kind: "owner", fromRole: "owner", toRole: "po", body: text }); },
-    });
+  /**
+   * Owner chat message. `attachmentIds` (staged uploads of this task) are claimed in the same transaction
+   * as the message and job; if any id is no longer claimable the whole transaction rolls back (409).
+   */
+  async ownerMessage(taskId: string, text: string, attachmentIds: string[] = []): Promise<DispatchResult> {
+    try {
+      return await this.dispatchLocked(taskId, { type: "owner_message", text }, {
+        inTx: (t) => {
+          if (t.error) return;
+          const m = this.repo.insertMessage({ taskId, kind: "owner", fromRole: "owner", toRole: "po", body: text });
+          if (attachmentIds.length === 0) return;
+          const n = this.repo.claimAttachments(taskId, m.id, attachmentIds, this.now().toISOString());
+          if (n !== attachmentIds.length) throw new AttachmentClaimError("an attachment is no longer available; re-attach and send again");
+        },
+      });
+    } catch (e) {
+      if (e instanceof AttachmentClaimError) return { ok: false, error: e.message };
+      throw e;
+    }
   }
 
   lock(taskId: string): Promise<DispatchResult> {
