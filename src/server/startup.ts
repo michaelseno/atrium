@@ -16,6 +16,7 @@ import { Engine } from "./engine/scheduler";
 import { ClaudeCliRunner } from "./runners/claudeCli";
 import type { Runner } from "./runners/types";
 import { resolvePaths } from "./config";
+import { sweep } from "./attachments/store";
 import { buildServer, listenConfig } from "./api/routes";
 import { devModeWarnings, resolveControlToken, resolveDevOrigins } from "./api/guard";
 
@@ -113,9 +114,11 @@ export async function startAtrium(env: Record<string, string | undefined>, o: { 
   let engine: Engine | undefined;
   let engineStarted = false;
   let closed = false;
+  let sweepTimer: NodeJS.Timeout | undefined;
   const close = async () => {
     if (closed) return;
     closed = true;
+    if (sweepTimer) clearInterval(sweepTimer);
     try {
       if (app) await app.close();
       if (engine && engineStarted) await engine.stop();
@@ -133,7 +136,7 @@ export async function startAtrium(env: Record<string, string | undefined>, o: { 
     engine = new Engine({ repo, bus, runner, dataDir: paths.dataDir });
     let ready = false;
     app = buildServer({
-      repo, bus, engine, port: listen.port, token, devOrigins, isReady: () => ready,
+      repo, bus, engine, dataDir: paths.dataDir, port: listen.port, token, devOrigins, isReady: () => ready,
       logger: { level: env.ATRIUM_LOG_LEVEL ?? "info" },
     });
 
@@ -145,6 +148,16 @@ export async function startAtrium(env: Record<string, string | undefined>, o: { 
     await engine.recover();
     engine.start();
     ready = true;
+    // Unclaimed uploads / crash leftovers: sweep now and hourly (never fatal, never keeps the process alive).
+    const runSweep = () => {
+      try {
+        const r = sweep(repo, paths.attachments);
+        if (r.staleRows || r.orphanFiles) app?.log.info(r, "attachment sweep");
+      } catch (e) { app?.log.warn({ err: e }, "attachment sweep failed"); }
+    };
+    runSweep();
+    sweepTimer = setInterval(runSweep, 3600_000);
+    sweepTimer.unref();
     const url = `http://${listen.host}:${listen.port}`;
     app.log.info(`Atrium listening on ${url}`); // never log the control token
     return { app, engine, url, close };

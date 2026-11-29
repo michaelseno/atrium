@@ -106,7 +106,7 @@ describe("db", () => {
       const before = new Repo(db1).db.prepare("SELECT key, value_json FROM settings ORDER BY key").all();
       db1.close();
       const db2 = openDb(file);
-      expect(db2.prepare("SELECT version FROM schema_version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
+      expect(db2.prepare("SELECT version FROM schema_version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
       expect(db2.pragma("journal_mode", { simple: true })).toBe("wal");
       expect(db2.prepare("SELECT key, value_json FROM settings ORDER BY key").all()).toEqual(before);
       db2.close();

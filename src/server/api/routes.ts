@@ -15,7 +15,11 @@ import type { Repo } from "../db/repo";
 import type { EventBus } from "../events/bus";
 import type { DispatchResult, Engine } from "../engine/scheduler";
 import type { TaskStage } from "../domain/types";
-import { REPO_ROOT } from "../config";
+import { createHash } from "node:crypto";
+import { REPO_ROOT, resolvePaths } from "../config";
+import { classify, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_STAGED_PER_TASK, sanitizeName } from "../attachments/validate";
+import { removeAttachmentFile, resolveExisting, ULID_RE, writeAttachment } from "../attachments/store";
+import type { AttachmentRow } from "../domain/types";
 import { dto, safeParse } from "./dto";
 import { injectTokenMeta, makeGuard } from "./guard";
 import { HEARTBEAT_MS, registerStream } from "./sse";
@@ -42,6 +46,8 @@ export interface ServerOptions {
   port: number;
   /** Per-launch control token required on mutating requests. */
   token: string;
+  /** Atrium data dir (attachments live in `<dataDir>/attachments`). Default: ATRIUM_DATA_DIR or ./data, like the engine. */
+  dataDir?: string;
   /** Built UI directory (default `<repo>/dist/web`). */
   webDir?: string;
   /** Extra allowed Origins (Vite dev server), already validated as loopback. */
@@ -58,7 +64,19 @@ const MAX_TEXT = 20_000;
 const text = () => z.string().trim().min(1).max(MAX_TEXT);
 
 const CreateTaskBody = z.object({ projectId: z.string().min(1).max(100), title: z.string().trim().min(1).max(200), idea: text() });
-const MessageBody = z.object({ text: text() });
+const AttId = z.string().regex(ULID_RE);
+const MessageBody = z.object({
+  text: z.string().trim().max(MAX_TEXT),
+  attachmentIds: z.array(AttId).max(MAX_ATTACHMENTS_PER_MESSAGE).optional(),
+}).superRefine((b, ctx) => {
+  const ids = b.attachmentIds ?? [];
+  if (new Set(ids).size !== ids.length) ctx.addIssue({ code: "custom", path: ["attachmentIds"], message: "attachmentIds must be unique" });
+  if (b.text === "" && ids.length === 0) ctx.addIssue({ code: "custom", path: ["text"], message: "text is required unless files are attached" });
+});
+const UploadQuery = z.object({ name: z.string().min(1).max(2000) });
+const TaskAttParams = z.object({ id: z.string().min(1).max(100), attId: z.string() });
+const AttParams = z.object({ attId: z.string() });
+const attachmentDto = (a: AttachmentRow) => ({ id: a.id, name: a.name, kind: a.kind, mime: a.mime, sizeBytes: a.size_bytes });
 const SendBackBody = z.object({ notes: text() });
 const AnswerBody = z.object({ answer: text() });
 /** M2: the approval names the decision and commit the owner reviewed. */
@@ -97,6 +115,7 @@ export function buildServer(o: ServerOptions): FastifyInstance {
   const { repo, bus, engine } = o;
   const app = Fastify({ logger: o.logger ?? false, bodyLimit: 1024 * 1024 });
   const webDir = path.resolve(o.webDir ?? path.join(REPO_ROOT, "dist", "web"));
+  const attachmentsRoot = resolvePaths(o.dataDir ?? process.env.ATRIUM_DATA_DIR ?? "./data").attachments;
 
   const port = () => o.port !== 0 ? o.port : ((app.server.address() as AddressInfo | null)?.port ?? 0);
   app.addHook("onRequest", makeGuard({ port, token: o.token, devOrigins: (o.devOrigins ?? []).map((s) => s.toLowerCase()) }));
@@ -123,6 +142,9 @@ export function buildServer(o: ServerOptions): FastifyInstance {
       return reply.code(err.statusCode).send(err.details === undefined ? { error: err.message } : { error: err.message, issues: err.details });
     }
     const status = (err as { statusCode?: number }).statusCode;
+    if (status === 413 && req.routeOptions?.url === "/api/tasks/:id/attachments") {
+      return reply.code(413).send({ error: "file is larger than 10 MB" });
+    }
     if (status && status >= 400 && status < 500) return reply.code(status).send({ error: (err as Error).message });
     req.log.error({ err }, "unhandled error");
     return reply.code(500).send({ error: "internal error" });
@@ -161,9 +183,11 @@ export function buildServer(o: ServerOptions): FastifyInstance {
 
   app.get("/api/tasks/:id/timeline", async (req) => {
     const id = taskId(req.params);
+    const byMessage = new Map<string, ReturnType<typeof attachmentDto>[]>();
+    for (const a of repo.listAttachments(id)) byMessage.set(a.message_id!, [...(byMessage.get(a.message_id!) ?? []), attachmentDto(a)]);
     const items = [
       ...repo.listEvents(id).map((e) => ({ source: "event" as const, at: e.created_at, event: dto(e) })),
-      ...repo.listMessages(id).map((m) => ({ source: "message" as const, at: m.created_at, message: dto(m) })),
+      ...repo.listMessages(id).map((m) => ({ source: "message" as const, at: m.created_at, message: { ...dto(m), attachments: byMessage.get(m.id) ?? [] } })),
     ];
     // Stable sort: by time; on equal timestamps events precede messages, each in insertion order.
     items.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
@@ -193,6 +217,25 @@ export function buildServer(o: ServerOptions): FastifyInstance {
     return { runners: [{ runner: "claude-cli", pausedUntil: rs?.paused_until ?? null, backoffLevel: rs?.backoff_level ?? 0 }] };
   });
 
+  /** Download / display one sent or staged attachment (stored, verified type; never html/svg). */
+  app.get("/api/attachments/:attId/content", async (req, reply) => {
+    const { attId } = parse(AttParams, req.params, "path");
+    const row = ULID_RE.test(attId) ? repo.getAttachment(attId) : undefined;
+    const file = row ? resolveExisting(attachmentsRoot, row) : null;
+    if (!row || !file) throw new HttpError(404, "attachment not found");
+    const ascii = row.name.replace(/[^\x20-\x7e]|["\\%;]/g, "_");
+    const star = encodeURIComponent(row.name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+    return reply
+      .header("content-type", row.mime)
+      .header("content-length", fs.statSync(file).size)
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-security-policy", "default-src 'none'; img-src 'self'; sandbox")
+      .header("cache-control", "private, no-store")
+      .header("content-disposition", `${row.kind === "pdf" ? "attachment" : "inline"}; filename="${ascii}"; filename*=UTF-8''${star}`)
+      .send(fs.createReadStream(file));
+  });
+
   app.get("/api/agents/activity", async () => engine.agentActivity());
 
   registerStream(app, bus, o.heartbeatMs ?? HEARTBEAT_MS);
@@ -210,7 +253,59 @@ export function buildServer(o: ServerOptions): FastifyInstance {
   app.post("/api/tasks/:id/messages", async (req, reply) => {
     const id = taskId(req.params);
     const b = parse(MessageBody, req.body, "body");
-    return result(reply, await engine.ownerMessage(id, b.text));
+    const ids = b.attachmentIds ?? [];
+    for (const attId of ids) {
+      const a = repo.getAttachment(attId);
+      if (!a || a.task_id !== id || a.message_id !== null) throw new HttpError(409, `attachment ${attId} is not available`);
+    }
+    const r = await engine.ownerMessage(id, b.text, ids);
+    if (r.ok && ids.length) req.log.info({ taskId: id, count: ids.length }, "attachments claimed");
+    return result(reply, r);
+  });
+
+  // Raw-bytes upload (no multipart): an encapsulated plugin gives this route its own octet-stream parser
+  // and a 10 MiB limit while the app-wide limit stays 1 MiB. Hooks and the error handler are inherited.
+  app.register(async (scope) => {
+    scope.addContentTypeParser("application/octet-stream", { parseAs: "buffer", bodyLimit: MAX_ATTACHMENT_BYTES }, (_req, body, done) => done(null, body));
+    scope.post("/api/tasks/:id/attachments", { bodyLimit: MAX_ATTACHMENT_BYTES }, async (req, reply) => {
+      const id = taskId(req.params);
+      const q = parse(UploadQuery, req.query, "query");
+      const task = requireTask(id);
+      if (task.stage !== "refining") throw new HttpError(409, `attachments can only be added while refining (stage ${task.stage})`);
+      if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/octet-stream")) {
+        throw new HttpError(415, "send the file as application/octet-stream");
+      }
+      const name = sanitizeName(q.name);
+      if (!name) throw new HttpError(400, "invalid file name");
+      const bytes = req.body;
+      if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw new HttpError(400, "file is empty");
+      if (repo.countStagedAttachments(id) >= MAX_STAGED_PER_TASK) throw new HttpError(409, `too many unsent attachments (max ${MAX_STAGED_PER_TASK}); send or remove some first`);
+      const c = classify(name, bytes);
+      if ("error" in c) {
+        req.log.info({ taskId: id, reason: "rejected" }, "attachment rejected");
+        throw new HttpError(415, c.error);
+      }
+      const attId = repo.newAttachmentId();
+      const parts = { id: attId, task_id: id, ext: c.ext };
+      writeAttachment(attachmentsRoot, parts, bytes); // file first, row second: a crash leaves a row-less file for the sweeper
+      let row: AttachmentRow;
+      try {
+        row = repo.insertAttachment({ id: attId, taskId: id, name, kind: c.kind, mime: c.mime, ext: c.ext, sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+      } catch (e) { removeAttachmentFile(attachmentsRoot, parts); throw e; }
+      req.log.info({ taskId: id, attachmentId: attId, kind: c.kind, sizeBytes: bytes.length }, "attachment staged");
+      return reply.code(201).send({ attachment: { ...attachmentDto(row), createdAt: row.created_at } });
+    });
+  });
+
+  app.delete("/api/tasks/:id/attachments/:attId", async (req, reply) => {
+    const p = parse(TaskAttParams, req.params, "path");
+    const id = taskId({ id: p.id });
+    const a = ULID_RE.test(p.attId) ? repo.getAttachment(p.attId) : undefined;
+    if (!a || a.task_id !== id) throw new HttpError(404, "attachment not found");
+    if (a.message_id !== null) throw new HttpError(409, "attachment was already sent");
+    repo.deleteAttachment(a.id);
+    removeAttachmentFile(attachmentsRoot, a);
+    return reply.code(204).send();
   });
 
   app.post("/api/tasks/:id/lock", async (req, reply) => result(reply, await engine.lock(taskId(req.params))));
