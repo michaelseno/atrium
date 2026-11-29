@@ -3,6 +3,14 @@ import { useEffect, useId, useRef, type ReactNode } from "react";
 const FOCUSABLE = 'button:not(:disabled), [href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
 /**
+ * Focusable elements in document order. Browsers return querySelectorAll results in document order, but some DOM
+ * implementations (jsdom's selector engine) group them by selector, which would make the trap wrap to the wrong end.
+ */
+export function inDocumentOrder<T extends Element>(list: NodeListOf<T>): T[] {
+  return Array.from(list).sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+}
+
+/**
  * Modal dialog: focus moves in (to `[data-autofocus]`, always the safe action), Tab is trapped, Esc closes, focus
  * returns to the opener — or, if the opener is gone, to `fallbackFocus()`. While `busy`, Esc and backdrop clicks
  * are ignored.
@@ -31,7 +39,7 @@ export function Dialog({ title, onClose, children, busy = false, fallbackFocus, 
         return;
       }
       if (e.key !== "Tab") return;
-      const els = Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE));
+      const els = inDocumentOrder(node.querySelectorAll<HTMLElement>(FOCUSABLE));
       if (els.length === 0) { e.preventDefault(); return; }
       const first = els[0]!;
       const last = els[els.length - 1]!;

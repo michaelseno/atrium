@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { screen, within, waitFor } from "@testing-library/react";
+import { screen, within, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 vi.mock("../../src/web/api", async (orig) => (await import("./apiMock")).apiMock(await orig<object>()));
@@ -74,6 +74,18 @@ describe("R1 transcript", () => {
     await screen.findByRole("list", { name: "Conversation" });
     await userEvent.type(composer(), "Hello{Control>}{Enter}{/Control}");
     expect(api.sendMessage).toHaveBeenCalledWith("t1", "Hello");
+  });
+
+  it("a fast double Ctrl/Cmd+Enter posts once", async () => {
+    vi.mocked(api.sendMessage).mockReturnValue(new Promise(() => {}));
+    open();
+    await screen.findByRole("list", { name: "Conversation" });
+    await userEvent.type(composer(), "Once");
+    const box = composer();
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(box, { key: "Enter", metaKey: true });
+    expect(api.sendMessage).toHaveBeenCalledTimes(1);
+    expect(within(transcript()).getAllByText("Once")).toHaveLength(1);
   });
 
   it("removes the bubble, restores the text and shows an alert when sending fails; 503 has its own copy", async () => {
@@ -189,6 +201,27 @@ describe("R6 narrow screens", () => {
     await userEvent.click(spec);
     expect(spec.getAttribute("aria-selected")).toBe("true");
     expect((screen.getByRole("tabpanel", { name: /Spec draft/ }) as HTMLElement).hidden).toBe(false);
+  });
+});
+
+describe("R6 tab keyboard", () => {
+  it("Arrow keys, Home and End move between Chat and Spec draft", async () => {
+    narrowViewport(true);
+    open();
+    const tabs = await screen.findByRole("tablist");
+    const chat = within(tabs).getByRole("tab", { name: "Chat" });
+    const spec = within(tabs).getByRole("tab", { name: /Spec draft/ });
+    chat.focus();
+    await userEvent.keyboard("{End}");
+    expect(document.activeElement).toBe(spec);
+    expect(spec.getAttribute("aria-selected")).toBe("true");
+    await userEvent.keyboard("{Home}");
+    expect(document.activeElement).toBe(chat);
+    expect(chat.getAttribute("aria-selected")).toBe("true");
+    await userEvent.keyboard("{ArrowRight}");
+    expect(document.activeElement).toBe(spec);
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(document.activeElement).toBe(chat);
   });
 });
 

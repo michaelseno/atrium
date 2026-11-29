@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { screen, within, waitFor, act } from "@testing-library/react";
+import { screen, within, waitFor, act, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 vi.mock("../../src/web/api", async (orig) => (await import("./apiMock")).apiMock(await orig<object>()));
 import * as api from "../../src/web/api";
+import { inDocumentOrder } from "../../src/web/components/Dialog";
 import { activity, defaults, escalation, finalApproval, location, narrowViewport, renderApp, task } from "./helpers";
 
 beforeEach(() => {
@@ -119,6 +120,39 @@ describe("S4 narrow layout", () => {
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Menu" })).toBeNull();
     expect(document.activeElement).toBe(menu);
+  });
+});
+
+describe("S4 drawer focus", () => {
+  it("Tab from the last focusable wraps to the first; Shift+Tab from the first wraps to the last", async () => {
+    narrowViewport(true);
+    renderApp("/projects");
+    fireEvent.click(screen.getByRole("button", { name: /menu/i }));
+    const drawer = screen.getByRole("dialog", { name: "Menu" });
+    const focusables = inDocumentOrder(drawer.querySelectorAll<HTMLElement>('button:not(:disabled), [href]'));
+    const first = focusables[0]!;
+    const last = focusables[focusables.length - 1]!;
+    const tab = (shift = false) => fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey: shift });
+    expect(document.activeElement).toBe(first);
+    tab(true);
+    expect(document.activeElement).toBe(last);
+    tab();
+    expect(document.activeElement).toBe(first);
+  });
+
+  it("close button returns focus to Menu; closing by navigating lets the new page h1 take focus", async () => {
+    narrowViewport(true);
+    renderApp("/projects");
+    const menu = screen.getByRole("button", { name: /menu/i });
+    await userEvent.click(menu);
+    await userEvent.click(screen.getByRole("button", { name: "Close menu" }));
+    expect(document.activeElement).toBe(menu);
+    await userEvent.click(menu);
+    const drawer = screen.getByRole("dialog", { name: "Menu" });
+    await userEvent.click(within(drawer).getByRole("link", { name: /^agents$/i }));
+    const h1 = await screen.findByRole("heading", { level: 1, name: "Agents" });
+    await waitFor(() => expect(document.activeElement).toBe(h1));
+    expect(screen.queryByRole("dialog", { name: "Menu" })).toBeNull();
   });
 });
 

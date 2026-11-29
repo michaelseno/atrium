@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
-import { execSync } from "node:child_process";
 import { render } from "@testing-library/react";
 import { agoText, deriveTitle, excerpt, formatDuration, relTime, stageStep, waitReasonText } from "../../src/web/format";
 import { nowLine, nowText } from "../../src/web/nowline";
@@ -139,12 +138,13 @@ describe("cross-cutting guards", () => {
       expect(fs.readFileSync(f, "utf8"), f).not.toMatch(/dangerouslySetInnerHTML|innerHTML\s*=/);
     }
   });
-  it("X4: the api.ts token handling is unchanged versus the base commit", () => {
-    let base = "";
-    try { base = execSync("git show ab48b4f:src/web/api.ts", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return; }
-    const tokenPart = (s: string) => s.slice(s.indexOf("/** Read once"), s.indexOf("const enc ="));
-    expect(tokenPart(fs.readFileSync("src/web/api.ts", "utf8"))).toBe(tokenPart(base));
-    expect(tokenPart(base).length).toBeGreaterThan(100);
+  it("X4: the api.ts token handling matches the pinned block from the base commit (ab48b4f)", () => {
+    const api = fs.readFileSync("src/web/api.ts", "utf8");
+    const start = api.indexOf("/** Read once");
+    const end = api.indexOf("const enc =");
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    expect(api.slice(start, end)).toBe(PINNED_TOKEN_BLOCK);
   });
   it("X3: only the working glyph animates, and reduced motion turns all animation off", () => {
     const css = fs.readFileSync("src/web/styles.css", "utf8");
@@ -169,3 +169,30 @@ describe("cross-cutting guards", () => {
     expect(direct).toEqual([]);
   });
 });
+
+/** Verbatim token block of src/web/api.ts at ab48b4f (token from the meta tag, X-Atrium-Token on mutations only). */
+const PINNED_TOKEN_BLOCK = `/** Read once; never logged, never put in a URL. */
+const token: string =
+  (typeof document !== "undefined" && document.querySelector('meta[name="atrium-token"]')?.getAttribute("content")) || "";
+
+async function request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (method !== "GET") {
+    headers["X-Atrium-Token"] = token;
+    headers["Content-Type"] = "application/json";
+  }
+  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  let json: unknown = null;
+  try {
+    json = await res.json();
+  } catch {
+    /* non-JSON body */
+  }
+  if (!res.ok) {
+    const msg = (json as { error?: string } | null)?.error ?? \`Request failed (\${res.status})\`;
+    throw new ApiError(res.status, msg);
+  }
+  return json as T;
+}
+
+`;

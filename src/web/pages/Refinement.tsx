@@ -100,9 +100,12 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
     if (nearBottom.current) setNewBelow(false);
   };
 
+  // One message in flight at a time: a fast double Ctrl/Cmd+Enter must post once.
+  const sending = useRef(false);
   async function send() {
     const body = text.trim();
-    if (!body || body.length > MAX_TEXT) return;
+    if (!body || body.length > MAX_TEXT || sending.current) return;
+    sending.current = true;
     const p: Pending = { key: ++pendingKey, text: body, at: Date.now(), sent: false };
     nearBottom.current = true;
     setPending((l) => [...l, p]);
@@ -116,6 +119,8 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
       setPending((l) => l.filter((x) => x.key !== p.key));
       setText(body);
       setError(err instanceof api.ApiError && err.status === 503 ? "Atrium is still starting — your message is kept." : `Couldn't send: ${errText(err)}`);
+    } finally {
+      sending.current = false;
     }
   }
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -141,6 +146,17 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
             : null;
 
   const tooLong = text.trim().length > MAX_TEXT;
+  // Tabs keyboard model: Left/Right move between the two tabs, Home → first, End → last.
+  const tabKeys = (e: KeyboardEvent<HTMLButtonElement>) => {
+    const order = ["chat", "spec"] as const;
+    const cur = order.indexOf(tab);
+    const next = e.key === "Home" ? 0 : e.key === "End" ? order.length - 1
+      : e.key === "ArrowRight" ? (cur + 1) % order.length : e.key === "ArrowLeft" ? (cur + order.length - 1) % order.length : -1;
+    if (next < 0) return;
+    e.preventDefault();
+    setTab(order[next]!);
+    document.getElementById(`tab-${order[next]}`)?.focus();
+  };
   const lockButton = (
     <button type="button" className="btn btn-primary" onClick={() => setConfirmLock(true)}>Lock spec…</button>
   );
@@ -262,12 +278,12 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
           <div role="tablist" aria-label="Refinement" className="tabs">
             <button type="button" role="tab" id="tab-chat" className="tab" aria-selected={tab === "chat"} aria-controls="panel-chat"
               tabIndex={tab === "chat" ? 0 : -1} onClick={() => setTab("chat")}
-              onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { setTab("spec"); document.getElementById("tab-spec")?.focus(); } }}>
+              onKeyDown={tabKeys}>
               Chat
             </button>
             <button type="button" role="tab" id="tab-spec" className="tab" aria-selected={tab === "spec"} aria-controls="panel-spec"
               tabIndex={tab === "spec" ? 0 : -1} onClick={() => setTab("spec")}
-              onKeyDown={(e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { setTab("chat"); document.getElementById("tab-chat")?.focus(); } }}>
+              onKeyDown={tabKeys}>
               Spec draft
               {refinement.readyToLock && <span className="st-done pill"><StatusGlyph status="done" size={10} />Ready</span>}
             </button>

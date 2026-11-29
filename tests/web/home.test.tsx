@@ -166,6 +166,22 @@ describe("H5 submitting an idea", () => {
     expect(api.createTask).toHaveBeenCalledWith({ projectId: "p1", title: "Custom name", idea: "first line" });
   });
 
+  it("clearing the idea drops an edited task name so the next idea derives its own", async () => {
+    vi.mocked(api.createTask).mockResolvedValue(task({ id: "n3", stage: "refining" }));
+    renderApp("/");
+    await screen.findByText(/Describe what to build/);
+    await userEvent.type(ideaBox(), "first idea");
+    await userEvent.click(screen.getByRole("button", { name: "Edit task name" }));
+    await userEvent.clear(screen.getByLabelText("Task name"));
+    await userEvent.type(screen.getByLabelText("Task name"), "Old override");
+    await userEvent.clear(ideaBox());
+    expect(screen.queryByLabelText("Task name")).toBeNull();
+    await userEvent.type(ideaBox(), "second idea");
+    expect(screen.getByText(/Task name:/).textContent).toContain("second idea");
+    await userEvent.click(screen.getByRole("button", { name: /start refining/i }));
+    expect(api.createTask).toHaveBeenCalledWith({ projectId: "p1", title: "second idea", idea: "second idea" });
+  });
+
   it("keeps the draft and shows an alert on error; 404 and 503 have specific copy", async () => {
     vi.mocked(api.createTask)
       .mockRejectedValueOnce(new api.ApiError(400, "title too long"))

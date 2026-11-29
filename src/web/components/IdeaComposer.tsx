@@ -65,7 +65,12 @@ export function IdeaComposer({ variant, draft, setDraft, projects, onProjectsSta
         ? "e.g. Add a check that blocks a release when a required evidence file is missing, with tests."
         : "Describe a change in plain words. The product owner will help you refine it."}
       aria-invalid={tooLong || undefined} aria-describedby={describedBy}
-      onChange={(e) => setDraft({ ...draft, idea: e.target.value })} onKeyDown={onKey}
+      onChange={(e) => {
+        const idea = e.target.value;
+        // An emptied idea drops the task-name override, so the next idea derives its own name.
+        if (idea.trim() === "") { setDraft({ ...draft, idea, title: null }); setEditing(false); }
+        else setDraft({ ...draft, idea });
+      }} onKeyDown={onKey}
       onFocus={() => onFocusChange(true)} onBlur={() => onFocusChange(false)}
     />
   );

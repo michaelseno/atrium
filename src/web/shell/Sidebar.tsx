@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, NavLink, useLocation } from "react-router-dom";
+import { inDocumentOrder } from "../components/Dialog";
 import { Icon, type IconName } from "../components/icons";
 import { useShell } from "./ShellContext";
 import { ThemeToggle } from "./ThemeToggle";
@@ -81,16 +82,21 @@ export function TopBar() {
   const drawer = useRef<HTMLDivElement>(null);
   const count = useNeedsCount();
   const loc = useLocation();
-  useEffect(() => { setOpen(false); }, [loc.key]);
+  // Focus returns to Menu only when the drawer is dismissed (Esc, close button, backdrop); after navigation the new
+  // page's h1 takes focus instead.
+  const refocus = useRef(false);
+  const dismiss = () => { refocus.current = true; setOpen(false); };
+  const closeForNav = () => { refocus.current = false; setOpen(false); };
+  useEffect(() => { closeForNav(); }, [loc.key]);
 
   useEffect(() => {
     if (!open) return;
     const node = drawer.current!;
     node.querySelector<HTMLElement>(FOCUSABLE)?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); setOpen(false); return; }
+      if (e.key === "Escape") { e.preventDefault(); dismiss(); return; }
       if (e.key !== "Tab") return;
-      const els = Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE));
+      const els = inDocumentOrder(node.querySelectorAll<HTMLElement>(FOCUSABLE));
       if (els.length === 0) return;
       const first = els[0]!;
       const last = els[els.length - 1]!;
@@ -102,7 +108,8 @@ export function TopBar() {
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
-      menuBtn.current?.focus();
+      if (refocus.current) menuBtn.current?.focus();
+      refocus.current = false;
     };
   }, [open]);
 
@@ -123,14 +130,14 @@ export function TopBar() {
       </header>
       {open && (
         <>
-          <div className="drawer-backdrop" onMouseDown={() => setOpen(false)} />
+          <div className="drawer-backdrop" onMouseDown={dismiss} />
           <div ref={drawer} className="drawer" role="dialog" aria-modal="true" aria-label="Menu">
             <div className="spread">
               <Brand />
-              <button type="button" className="icon-btn" aria-label="Close menu" onClick={() => setOpen(false)}><Icon name="x" size={18} /></button>
+              <button type="button" className="icon-btn" aria-label="Close menu" onClick={dismiss}><Icon name="x" size={18} /></button>
             </div>
-            <NewIdeaLink onNavigate={() => setOpen(false)} />
-            <nav aria-label="Main"><NavItems onNavigate={() => setOpen(false)} /></nav>
+            <NewIdeaLink onNavigate={closeForNav} />
+            <nav aria-label="Main"><NavItems onNavigate={closeForNav} /></nav>
             <UsageMeters />
             <ThemeToggle />
           </div>
