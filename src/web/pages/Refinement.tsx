@@ -1,7 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import * as api from "../api";
+import { SentAttachments, StagedChip, formatSize, type StagedFile } from "../components/AttachmentChip";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { Icon } from "../components/icons";
 import { Markdown } from "../components/Markdown";
 import { NowLine } from "../components/NowLine";
 import { PageState, Skeleton } from "../components/PageState";
@@ -18,8 +20,12 @@ import { NARROW, useMediaQuery } from "../useMediaQuery";
 import { useNow } from "../useNow";
 import { useLive } from "../useStream";
 
-interface Pending { key: number; text: string; at: number; sent: boolean }
+interface Pending { key: number; text: string; at: number; sent: boolean; attachments: api.AttachmentRef[] }
 let pendingKey = 0;
+let fileKey = 0;
+const ATTACH_HINT = "Up to 5 files, 10 MB each: text, code, images, PDF";
+const ACCEPT = api.ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(",");
+const extOf = (name: string) => (name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "");
 
 export function NotFoundTask() {
   return (
@@ -66,8 +72,8 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
   const ready = editable && refinement.readyToLock;
   const messages = timeline.flatMap((i) => (i.source === "message" ? [i.message] : []));
   // A sent bubble stays until the server transcript contains the matching owner message.
-  const owner = messages.filter((m) => m.fromRole === "owner").map((m) => ({ body: m.body, at: Date.parse(m.createdAt) }));
-  const shown = pending.filter((p) => !(p.sent && owner.some((m) => m.body === p.text && m.at >= p.at - 5000)));
+  const owner = messages.filter((m) => m.fromRole === "owner").map((m) => ({ body: m.body, at: Date.parse(m.createdAt), n: (m.attachments ?? []).length }));
+  const shown = pending.filter((p) => !(p.sent && owner.some((m) => m.body === p.text && m.n === p.attachments.length && m.at >= p.at - 5000)));
   const lastFrom = shown.length > 0 ? "owner" : messages.at(-1)?.fromRole;
   const po = shell.activity.data?.roles.find((r) => r.role === "po" && r.taskId === id);
   const project = shell.projects.data?.find((p) => p.id === task.projectId);
@@ -100,27 +106,123 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
     if (nearBottom.current) setNewBelow(false);
   };
 
+  // Attachments: staged uploads shown as chips above the textarea.
+  const [files, setFiles] = useState<StagedFile[]>([]);
+  const [attachErr, setAttachErr] = useState<string | null>(null);
+  const [attachNote, setAttachNote] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const dragDepth = useRef(0);
+  const removed = useRef(new Set<number>());
+  const fileInput = useRef<HTMLInputElement>(null);
+  const attachBtn = useRef<HTMLButtonElement>(null);
+  const textArea = useRef<HTMLTextAreaElement>(null);
+  const chipList = useRef<HTMLUListElement>(null);
+  const uploading = files.some((f) => f.status === "uploading");
+  const readyFiles = files.filter((f) => f.status === "ready" && f.attachment);
+
+  // A missed drop must never navigate the browser away from the page.
+  useEffect(() => {
+    if (!editable) return;
+    const stop = (e: globalThis.DragEvent) => { if (e.dataTransfer?.types?.includes("Files")) e.preventDefault(); };
+    window.addEventListener("dragover", stop);
+    window.addEventListener("drop", stop);
+    return () => { window.removeEventListener("dragover", stop); window.removeEventListener("drop", stop); };
+  }, [editable]);
+
+  function addFiles(list: File[]) {
+    if (busy || list.length === 0) return;
+    const problems: string[] = [];
+    let count = files.filter((f) => f.status !== "error").length;
+    const accepted: File[] = [];
+    for (const f of list) {
+      if (!(api.ATTACHMENT_EXTENSIONS as readonly string[]).includes(extOf(f.name))) problems.push(`${f.name}: this file type isn't supported. Use text, code, images (png, jpg, webp, gif) or PDF.`);
+      else if (f.size === 0) problems.push(`${f.name}: the file is empty.`);
+      else if (f.size > api.MAX_ATTACHMENT_BYTES) problems.push(`${f.name}: larger than 10 MB (${formatSize(f.size)}).`);
+      else if (count >= api.MAX_ATTACHMENTS_PER_MESSAGE) problems.push(`${f.name}: a message can have at most ${api.MAX_ATTACHMENTS_PER_MESSAGE} files.`);
+      else { accepted.push(f); count++; }
+    }
+    setAttachErr(problems.length ? problems.join(" ") : null);
+    setAttachNote(accepted.length ? `Uploading ${accepted.length} ${accepted.length === 1 ? "file" : "files"}…` : "");
+    for (const f of accepted) {
+      const key = ++fileKey;
+      setFiles((l) => [...l, { key, name: f.name, size: f.size, status: "uploading" }]);
+      api.uploadAttachment(id, f).then(
+        (att) => {
+          if (removed.current.has(key)) { removed.current.delete(key); void api.deleteAttachment(id, att.id).catch(() => {}); return; }
+          setFiles((l) => l.map((x) => (x.key === key ? { ...x, status: "ready", attachment: att } : x)));
+          setAttachNote(`${f.name} attached.`);
+        },
+        (err) => {
+          if (removed.current.delete(key)) return;
+          const m = err instanceof api.ApiError && err.status === 503 ? "Atrium is still starting. Remove this file and try again in a few seconds." : errText(err);
+          setFiles((l) => l.map((x) => (x.key === key ? { ...x, status: "error", error: m } : x)));
+          setAttachNote("");
+        },
+      );
+    }
+  }
+  async function removeFile(key: number) {
+    const f = files.find((x) => x.key === key);
+    if (!f) return;
+    const idx = files.indexOf(f);
+    const focusAfter = () => queueMicrotask(() => {
+      const btns = chipList.current?.querySelectorAll<HTMLButtonElement>(".att-remove");
+      const target = btns && btns.length > 0 ? btns[Math.min(idx, btns.length - 1)] : textArea.current;
+      (target ?? textArea.current)?.focus();
+    });
+    if (f.status === "ready" && f.attachment) {
+      try { await api.deleteAttachment(id, f.attachment.id); }
+      catch (err) { setAttachErr(`Couldn't remove ${f.name}: ${errText(err)}`); return; }
+    } else if (f.status === "uploading") removed.current.add(key);
+    setFiles((l) => l.filter((x) => x.key !== key));
+    setAttachErr(null);
+    setAttachNote(`${f.name} removed.`);
+    focusAfter();
+  }
+  const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const dnd = !editable ? {} : {
+    onDragEnter: (e: DragEvent) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth.current++; if (!busy) setDragging(true); },
+    onDragOver: (e: DragEvent) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = busy ? "none" : "copy"; },
+    onDragLeave: (e: DragEvent) => { if (!hasFiles(e)) return; dragDepth.current = Math.max(0, dragDepth.current - 1); if (dragDepth.current === 0) setDragging(false); },
+    onDrop: (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth.current = 0;
+      setDragging(false);
+      addFiles(Array.from(e.dataTransfer.files));
+    },
+  };
+
   // One message in flight at a time: a fast double Ctrl/Cmd+Enter must post once.
   const sending = useRef(false);
   async function send() {
     const body = text.trim();
-    if (!body || body.length > MAX_TEXT || sending.current) return;
+    const ids = readyFiles.map((f) => f.attachment!.id);
+    if ((!body && ids.length === 0) || body.length > MAX_TEXT || uploading || sending.current) return;
     sending.current = true;
-    const p: Pending = { key: ++pendingKey, text: body, at: Date.now(), sent: false };
+    setBusy(true);
+    const sentFiles = files;
+    const refs: api.AttachmentRef[] = readyFiles.map((f) => { const { createdAt: _c, ...ref } = f.attachment!; return ref; });
+    const p: Pending = { key: ++pendingKey, text: body, at: Date.now(), sent: false, attachments: refs };
     nearBottom.current = true;
     setPending((l) => [...l, p]);
     setText("");
+    setFiles((l) => l.filter((f) => f.status === "error"));
     setError(null);
+    setAttachErr(null);
     try {
-      await api.sendMessage(id, body);
+      await (ids.length ? api.sendMessage(id, body, ids) : api.sendMessage(id, body));
       setPending((l) => l.map((x) => (x.key === p.key ? { ...x, sent: true } : x)));
       reload();
     } catch (err) {
       setPending((l) => l.filter((x) => x.key !== p.key));
       setText(body);
+      setFiles(sentFiles);
       setError(err instanceof api.ApiError && err.status === 503 ? "Atrium is still starting — your message is kept." : `Couldn't send: ${errText(err)}`);
     } finally {
       sending.current = false;
+      setBusy(false);
     }
   }
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -177,7 +279,8 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
                 <RoleAvatar role={m.fromRole || "po"} />
                 <div className="bubble">
                   <span className="who">{mine ? "You" : roleName(m.fromRole)}</span>
-                  {mine ? <p className="owner-text">{m.body}</p> : <Markdown source={m.body} baseLevel={3} />}
+                  {mine ? (m.body ? <p className="owner-text">{m.body}</p> : null) : <Markdown source={m.body} baseLevel={3} />}
+                  <SentAttachments items={m.attachments ?? []} />
                   <time dateTime={m.createdAt}>{formatClock(m.createdAt)}</time>
                 </div>
               </li>
@@ -188,7 +291,8 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
               <RoleAvatar role="owner" />
               <div className="bubble">
                 <span className="who">You{p.sent ? "" : " · sending…"}</span>
-                <p className="owner-text">{p.text}</p>
+                {p.text && <p className="owner-text">{p.text}</p>}
+                <SentAttachments items={p.attachments} />
                 <span className="small muted">{p.sent ? "sent" : "sending…"}</span>
               </div>
             </li>
@@ -205,7 +309,8 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
       )}
       <p role="status" className="typing">{typing}</p>
       {editable ? (
-        <div className="composer">
+        <div className={`composer${dragging ? " dragging" : ""}`} data-dragging={dragging || undefined} {...dnd}>
+          {dragging && <div className="drop-hint" aria-hidden="true"><Icon name="paperclip" size={18} />Drop files to attach</div>}
           {narrow && ready && (
             <div className="notice notice-done">
               <span className="notice-text">The spec is ready to lock.</span>
@@ -213,18 +318,33 @@ function RefinementView({ detail, timeline, reload }: { detail: api.TaskDetail; 
             </div>
           )}
           <label htmlFor="refine-msg" className="visually-hidden">Reply to the product owner</label>
+          {files.length > 0 && (
+            <ul className="att-list" aria-label="Files to attach" ref={chipList}>
+              {files.map((f) => <StagedChip key={f.key} file={f} onRemove={(k) => void removeFile(k)} disabled={busy} />)}
+            </ul>
+          )}
           <div className="composer-row">
             <textarea
-              id="refine-msg" value={text} placeholder="Answer questions or add details…"
+              id="refine-msg" ref={textArea} value={text} placeholder="Answer questions or add details…"
               rows={Math.min(8, Math.max(2, text.split("\n").length))}
               aria-describedby={`refine-hint${error ? " refine-err" : ""}`} aria-invalid={tooLong || undefined}
               onChange={(e) => setText(e.target.value)} onKeyDown={onKey}
             />
-            <button type="button" className="btn btn-primary btn-lg" disabled={text.trim() === "" || tooLong} onClick={() => void send()}>
-              Send
-            </button>
+            <div className="composer-actions">
+              <input ref={fileInput} type="file" multiple accept={ACCEPT} className="visually-hidden" tabIndex={-1} aria-hidden="true" data-testid="attach-input"
+                onChange={(e) => { addFiles(Array.from(e.target.files ?? [])); e.target.value = ""; attachBtn.current?.focus(); }} />
+              <button type="button" ref={attachBtn} className="btn btn-lg" disabled={busy} aria-describedby="attach-hint" onClick={() => fileInput.current?.click()}>
+                <Icon name="paperclip" size={16} />Attach
+              </button>
+              <button type="button" className="btn btn-primary btn-lg" disabled={busy || uploading || (text.trim() === "" && readyFiles.length === 0) || tooLong} onClick={() => void send()}>
+                Send
+              </button>
+            </div>
           </div>
           <p id="refine-hint" className="small muted">Ctrl or Cmd + Enter to send.</p>
+          <p id="attach-hint" className="small muted">{ATTACH_HINT}. You can also drop files here.</p>
+          <p role="status" className="visually-hidden" data-testid="attach-status">{attachNote}</p>
+          {attachErr && <p role="alert" className="notice notice-error att-alert">{attachErr}</p>}
           {tooLong && <p className="field-error">Messages can be up to 20,000 characters.</p>}
           {error && <p id="refine-err" role="alert" className="notice notice-error">{error}</p>}
         </div>

@@ -7,5 +7,6 @@ export function apiMock<T extends object>(orig: T): T {
     listProjects: vi.fn(), listTasks: vi.fn(), createTask: vi.fn(), getTask: vi.fn(), getTimeline: vi.fn(),
     sendMessage: vi.fn(), lockTask: vi.fn(), cancelTask: vi.fn(), listOpenDecisions: vi.fn(), listRunners: vi.fn(),
     getActivity: vi.fn(), approve: vi.fn(), sendBack: vi.fn(), answerDecision: vi.fn(), getRun: vi.fn(),
+    uploadAttachment: vi.fn(), deleteAttachment: vi.fn(),
   };
 }
