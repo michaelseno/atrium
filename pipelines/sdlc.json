@@ -1,4 +1,4 @@
-{ "id": "sdlc", "version": 2,
+{ "id": "sdlc", "version": 3,
   "task": [
     { "stage": "refining",          "role": "po",        "mode": "refine", "gate": "owner_lock", "next": "planning" },
     { "stage": "planning",          "steps": [{ "role": "architect" }, { "role": "uiux", "when": "anySubtaskTag:ui" }],
@@ -14,4 +14,5 @@
       { "role": "security-reviewer", "when": "tag:security" },
       { "role": "qa", "verify": true } ],
     "maxLoops": 3 },
-  "escalation": { "role": "coordinator", "maxAgentQuestionsPerStep": 1 } }
+  "escalation": { "role": "coordinator", "maxAgentQuestionsPerStep": 1 },
+  "memory": { "role": "coordinator", "on": ["locked", "approved", "pr_opened", "cancelled"] } }

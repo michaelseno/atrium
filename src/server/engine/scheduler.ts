@@ -26,7 +26,10 @@ import {
   type CommitFn, type EffectsCtx, type Feedback, type VerifyFn,
 } from "./effects";
 import { executeSideEffects } from "./sideEffects";
-import { buildRunRequest } from "./runRequest";
+import { buildRunRequest, type PromptExtras } from "./runRequest";
+import { MemoryStore, type MemoryFields } from "../context/memory";
+import { extractReferences, GitHubContext, renderGitHubForPrompt, sanitizeReason, validateRepo, type GhRefItem } from "../context/github";
+import { enqueueMemoryJob, insertAgentEntry, insertEngineEntry, memoryFallback, memoryRoleFor, triggerOf } from "./memoryJobs";
 import { agentActivity, checkGuardrails, type AgentActivity } from "./usage";
 
 export { agentActivity, checkGuardrails } from "./usage";
@@ -50,6 +53,10 @@ export interface EngineOptions {
   commit?: CommitFn;
   /** Test-only fault injection (see effects.SimulatedCrash). */
   fault?: EffectsCtx["fault"];
+  /** Shared with the HTTP routes (one mutex per project file). Default: built from dataDir. */
+  memory?: MemoryStore;
+  /** Shared with the HTTP routes (one cache / single-flight). Default: built with `gh`. */
+  github?: GitHubContext;
 }
 
 export type DispatchResult = { ok: true } | { ok: false; error: string };
@@ -84,7 +91,9 @@ export class Engine {
   private readonly ctx: EffectsCtx;
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly pending = new Map<string, number>();
-  private readonly active = new Map<string, { taskId: string; promise: Promise<void>; abort: AbortController }>();
+  private readonly active = new Map<string, { taskId: string; mode: JobRow["mode"]; promise: Promise<void>; abort: AbortController }>();
+  readonly memory: MemoryStore;
+  readonly github: GitHubContext;
   private timer: NodeJS.Timeout | undefined;
   private started = false;
   private wakePending = false;
@@ -104,6 +113,8 @@ export class Engine {
       pipelineFor: (task) => this.pipeline(task.pipeline_id),
       ...(opts.fault ? { fault: opts.fault } : {}),
     };
+    this.memory = opts.memory ?? new MemoryStore({ repo: this.repo, bus: this.bus, projectsDir: resolvePaths(opts.dataDir).projects, now: this.now });
+    this.github = opts.github ?? new GitHubContext({ repo: this.repo, bus: this.bus, now: this.now, ...(opts.gh ? { exec: opts.gh } : {}) });
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -146,7 +157,8 @@ export class Engine {
         for (const r of this.repo.listRuns(j.id)) {
           if (r.status === "running") this.repo.updateRun(r.id, { status: "interrupted", endedAt: at });
         }
-        if (j.task_id && this.repo.getTask(j.task_id)?.stage === "cancelled") {
+        // memory_update jobs outlive a cancel (they summarise it) and never escalate (failAndEscalate falls back).
+        if (j.mode !== "memory_update" && j.task_id && this.repo.getTask(j.task_id)?.stage === "cancelled") {
           this.repo.updateJob(j.id, { status: "failed", waitReason: "cancelled", runId: null, finishedAt: at });
           continue;
         }
@@ -163,6 +175,8 @@ export class Engine {
       if (this.repo.getTask(row.task_id)?.stage === "cancelled") { this.repo.finishEffect(row.id, "cancelled"); continue; }
       await this.withTaskLock(row.task_id, () => this.runEffect(row));
     }
+    // Memory entries committed before a crash but not yet in the file (idempotent via markers).
+    await this.memory.applyPending();
   }
 
   // ---------------------------------------------------------------- scheduling
@@ -182,7 +196,8 @@ export class Engine {
 
     const candidates = [...this.repo.listJobs({ status: "queued" }), ...this.repo.listJobs({ status: "waiting_runner" })]
       .filter((j) => !j.not_before || j.not_before <= nowIso)
-      .sort((a, b) => a.id.localeCompare(b.id));
+      // memory_update first: a short read-only run that keeps the entry close to its milestone.
+      .sort((a, b) => Number(b.mode === "memory_update") - Number(a.mode === "memory_update") || a.id.localeCompare(b.id));
 
     const started: Promise<void>[] = [];
     for (const job of candidates) {
@@ -247,7 +262,7 @@ export class Engine {
         } catch (e2) { this.engineError(`escalating job ${job.id}`, e2); }
       })
       .finally(() => { this.active.delete(job.id); this.wake(); });
-    this.active.set(job.id, { taskId: job.task_id!, promise, abort });
+    this.active.set(job.id, { taskId: job.task_id!, mode: job.mode, promise, abort });
     return promise;
   }
 
@@ -293,6 +308,11 @@ export class Engine {
     };
     const usage = outcome.kind === "ok" ? outcome.usage : undefined;
 
+    if (job.mode === "memory_update") {
+      await this.finishMemoryJob(job, runId, { runnerError: outcome.kind === "error", raw: outcome.raw, result, usage, endRun, resetRunner, stillCurrent });
+      return;
+    }
+
     if ("error" in result) {
       const err = result.error;
       await this.dispatchLocked(taskId, { type: "job_unparseable", job: ref, attempt: attemptOf(this.repo, job) }, {
@@ -323,10 +343,94 @@ export class Engine {
     this.bus.append(job.task_id, "stale_result_dropped", { jobId: job.id, runId });
   }
 
+  /**
+   * memory_update result (§10.2): bypasses the machine. One transaction ends the run, finishes the job
+   * and records the entry (unique per job) — or, after a second unparseable output, a runner error or a
+   * non-`done` result, a fallback line. Never escalates. Then the entry is projected into the file.
+   */
+  private async finishMemoryJob(job: JobRow, runId: string, o: {
+    runnerError: boolean; raw: string; result: AgentResult | { error: string }; usage: unknown;
+    endRun: (p: Parameters<Repo["updateRun"]>[1]) => void; resetRunner: () => void; stillCurrent: () => string | null;
+  }): Promise<void> {
+    const taskId = job.task_id!;
+    const task = this.repo.getTask(taskId);
+    await this.withTaskLock(taskId, async () => {
+      if (o.stillCurrent() || !task) return this.dropped(job, runId);
+      const at = this.now().toISOString();
+      const usage = o.usage === undefined ? {} : { usage: o.usage };
+      this.repo.db.transaction(() => {
+        const r = o.result;
+        if ("error" in r) {
+          o.endRun({ status: o.runnerError ? "error" : "unparseable", rawOutput: o.raw, ...usage });
+          this.repo.updateJob(job.id, { status: "failed", finishedAt: at });
+          this.bus.append(taskId, "job_unparseable", { jobId: job.id, role: job.role, error: r.error });
+          o.resetRunner();
+          if (!o.runnerError && attemptOf(this.repo, job) < 2) {
+            const retry = this.repo.insertJob({ taskId, role: job.role, mode: job.mode, input: JSON.parse(job.input_json) as Record<string, unknown>, runner: this.ctx.runnerFor(job.role), retryOf: job.id });
+            this.bus.append(taskId, "job_enqueued", { jobId: retry.id, role: retry.role, mode: retry.mode, subtaskId: null });
+          } else {
+            memoryFallback(this.ctx, task, job, o.runnerError ? `runner error: ${r.error}` : `unparseable output: ${r.error}`);
+          }
+          return;
+        }
+        o.endRun({ status: "ok", rawOutput: o.raw, result: r, ...usage });
+        this.repo.updateJob(job.id, { status: "done", finishedAt: at });
+        this.bus.append(taskId, "job_finished", { jobId: job.id, role: job.role, mode: job.mode, status: r.status, summary: r.summary });
+        o.resetRunner();
+        const entry = (r.data as { memoryEntry?: MemoryFields } | undefined)?.memoryEntry;
+        if (r.status === "done" && entry) {
+          if (insertAgentEntry(this.ctx, task, job, entry)) this.bus.append(taskId, "memory_entry_recorded", { jobId: job.id, trigger: triggerOf(job) });
+        } else {
+          memoryFallback(this.ctx, task, job, `${r.status}: ${r.summary}`);
+        }
+      })();
+    });
+    if (task) await this.memory.applyPending(task.project_id);
+  }
+
+  /** Engine-side failure of a memory job: fallback line instead of an escalation (job still `running` with runId). */
+  private failMemoryJob(job: JobRow, runId: string | null, error: string): void {
+    const task = job.task_id ? this.repo.getTask(job.task_id) : undefined;
+    if (!task) return;
+    this.repo.db.transaction(() => {
+      const cur = this.repo.getJob(job.id);
+      if (cur?.status !== "running" || (cur.run_id ?? null) !== runId) return;
+      if (runId) this.repo.updateRun(runId, { status: "error", endedAt: this.now().toISOString() });
+      this.repo.updateJob(job.id, { status: "failed", runId: null, finishedAt: this.now().toISOString() });
+      this.bus.append(task.id, "job_failed", { jobId: job.id, role: job.role, error });
+      memoryFallback(this.ctx, task, job, error);
+    })();
+    void this.memory.applyPending(task.project_id);
+  }
+
+  /** Project memory + live GitHub context for a prompt. Never throws: GitHub problems become text. */
+  private async promptExtras(job: JobRow): Promise<PromptExtras> {
+    const task = job.task_id ? this.repo.getTask(job.task_id) : undefined;
+    const project = task ? this.repo.getProject(task.project_id) : undefined;
+    if (!task || !project) return { projectMemory: null, github: "GitHub unavailable: project not found" };
+    let projectMemory: string | null = null;
+    try { projectMemory = this.memory.renderForPrompt(project.id); } catch (e) { this.engineError(`memory for job ${job.id}`, e); }
+    try {
+      const st = await this.github.get(project);
+      const t = validateRepo(project.github_repo);
+      let refs: GhRefItem[] = [];
+      if (t && (st.status === "ok" || st.status === "stale")) {
+        const msgs = this.repo.listMessages(task.id)
+          .filter((m) => (job.subtask_id ? m.subtask_id === job.subtask_id : m.subtask_id === null)).slice(-50);
+        const numbers = extractReferences([task.title, task.idea, ...msgs.map((m) => m.body)].join("\n"), t);
+        if (numbers.length) refs = await this.github.referenced(project, numbers);
+      }
+      return { projectMemory, github: renderGitHubForPrompt(project, st, refs, this.now()) };
+    } catch (e) {
+      return { projectMemory, github: `GitHub unavailable: ${sanitizeReason((e as Error)?.message ?? String(e)) || "unknown error"}` };
+    }
+  }
+
   private async invokeRunner(job: JobRow, def: AgentDef | undefined, signal: AbortSignal): Promise<RunOutcome> {
     try {
       if (!def) return { kind: "error", message: `no agent definition for role ${job.role}`, raw: "" };
-      const req = buildRunRequest(this.repo, job, def, this.opts.dataDir);
+      const extras = await this.promptExtras(job);
+      const req = buildRunRequest(this.repo, job, def, this.opts.dataDir, extras);
       if ("error" in req) return { kind: "error", message: req.error, raw: "" };
       return await this.runner.run({ ...req, signal });
     } catch (e) {
@@ -357,6 +461,7 @@ export class Engine {
       if (o.effectId) this.repo.finishEffect(o.effectId, "done");
       return applyEffects(t, { ...this.ctx, task, event });
     })();
+    if (this.repo.listPendingMemoryEntries(task.project_id).length) await this.memory.applyPending(task.project_id);
     if (row && o.deferEffects) {
       void this.withTaskLock(taskId, () => this.runEffect(row)).catch((e) => this.engineError(`effect ${row.id}`, e));
     } else if (row) await this.runEffect(row);
@@ -426,6 +531,7 @@ export class Engine {
    */
   private failAndEscalate(job: JobRow, runId: string | null, what: string, error: string): void {
     if (!job.task_id) return;
+    if (job.mode === "memory_update") return this.failMemoryJob(job, runId, error); // never an owner decision
     this.repo.db.transaction(() => {
       const cur = this.repo.getJob(job.id);
       if (cur?.status !== "running" || (cur.run_id ?? null) !== runId) {
@@ -567,6 +673,7 @@ export class Engine {
         }
         for (const st of ["queued", "waiting_runner", "running"] as const) {
           for (const j of this.repo.listJobs({ taskId, status: st })) {
+            if (j.mode === "memory_update") continue; // memory jobs survive the cancel (§10.2)
             this.repo.updateJob(j.id, { status: "failed", waitReason: "cancelled", finishedAt: at });
             this.bus.append(taskId, "job_cancelled", { jobId: j.id, role: j.role, wasRunning: st === "running" });
           }
@@ -576,9 +683,17 @@ export class Engine {
         }
         this.repo.updateTask(taskId, { stage: "cancelled" });
         this.bus.append(taskId, "stage_changed", { from: t.stage, to: "cancelled" });
+        // Memory (§10.1): after the cancel loop so the new job is not failed by it.
+        const role = memoryRoleFor(this.pipeline(t.pipeline_id), "cancelled");
+        if (role) {
+          if (this.repo.countTaskRuns(taskId) > 0) enqueueMemoryJob(this.ctx, t, role, { trigger: "cancelled", stageAtCancel: t.stage });
+          else insertEngineEntry(this.ctx, t, "cancelled", [`Cancelled in ${t.stage} before any agent run.`]);
+        }
       })();
-      // Kill the running agent (its late result is dropped: the job row is no longer `running`).
-      for (const a of this.active.values()) if (a.taskId === taskId) a.abort.abort();
+      // Kill the running agent (its late result is dropped: the job row is no longer `running`). Memory runs continue.
+      for (const a of this.active.values()) if (a.taskId === taskId && a.mode !== "memory_update") a.abort.abort();
+      await this.memory.applyPending(t.project_id);
+      this.wake();
       return { ok: true } as DispatchResult;
     });
   }

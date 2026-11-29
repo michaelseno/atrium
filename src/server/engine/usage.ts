@@ -16,6 +16,8 @@ const WEEK = 7 * 24 * HOUR;
 /**
  * Checked before every job starts. Rolling windows counted from `runs.started_at`. When a cap is
  * reached, `until` is when enough of the counted runs have left the window for one more to fit.
+ * Owner decision (2026-11-29, memory design §16 Q1): `memory_update` runs are exempt from the per-task
+ * cap (neither checked against it nor counted in it) but count toward the window and week caps.
  */
 export function checkGuardrails(repo: Repo, job: JobRow, now: Date): GuardrailResult {
   const g = loadSettings(repo).guardrails;
@@ -23,7 +25,7 @@ export function checkGuardrails(repo: Repo, job: JobRow, now: Date): GuardrailRe
   const week = repo.listRunStartsSince(new Date(now.getTime() - WEEK).toISOString());
   const windowStart = new Date(now.getTime() - windowMs).toISOString();
   const inWindow = week.filter((r) => r.started_at >= windowStart);
-  const inTask = inWindow.filter((r) => r.task_id !== null && r.task_id === job.task_id);
+  const inTask = inWindow.filter((r) => r.task_id !== null && r.task_id === job.task_id && r.mode !== "memory_update");
 
   const capped = (runs: { started_at: string }[], max: number, spanMs: number) => {
     if (runs.length < max) return null;
@@ -35,7 +37,7 @@ export function checkGuardrails(repo: Repo, job: JobRow, now: Date): GuardrailRe
   if (until) return { ok: false, reason: "budget:week", until };
   until = capped(inWindow, g.maxRunsPerWindow, windowMs);
   if (until) return { ok: false, reason: "budget:window", until };
-  until = capped(inTask, g.maxRunsPerTaskPerWindow, windowMs);
+  until = job.mode === "memory_update" ? null : capped(inTask, g.maxRunsPerTaskPerWindow, windowMs);
   if (until) return { ok: false, reason: "budget:task", until };
   return { ok: true };
 }

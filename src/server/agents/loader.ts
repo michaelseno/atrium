@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
@@ -74,7 +74,25 @@ export const HOME_DENIED = [
 const WRITE_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit']);
 const baseName = (t: string) => t.split('(')[0]!.trim().toLowerCase();
 
-export function resolveTools(def: AgentDef, s: ProjectSettings): { allowed: string[]; disallowed: string[] } {
+/** Atrium data-dir entries agents must never write (task worktrees, also under the data dir, stay writable). */
+export const DATA_DIR_PROTECTED = ['projects/**', 'attachments/**', 'prompts/**', 'claude-config/**', 'atrium.db*', 'atrium.lock*'];
+
+/**
+ * Write/Edit deny rules for the Atrium data dir (memory, attachments, prompts, DB, lock). Absolute paths
+ * use the `//` rule prefix; both the resolved and the real path are listed (macOS /tmp vs /private/tmp).
+ */
+export function dataDirDenies(dataDir: string): string[] {
+  const roots = new Set<string>([dataDir]);
+  try { roots.add(realpathSync(dataDir)); } catch { /* not created yet */ }
+  const out: string[] = [];
+  for (const r of roots) {
+    const base = `/${r.replace(/\\/g, '/').replace(/\/+$/, '')}`;
+    for (const p of DATA_DIR_PROTECTED) out.push(`Edit(${base}/${p})`, `Write(${base}/${p})`);
+  }
+  return out;
+}
+
+export function resolveTools(def: AgentDef, s: ProjectSettings, o: { dataDir?: string } = {}): { allowed: string[]; disallowed: string[] } {
   const allowed: string[] = [];
   for (const t of def.tools) {
     if (def.access === 'read_only' && WRITE_TOOLS.has(baseName(t))) continue;
@@ -89,6 +107,7 @@ export function resolveTools(def: AgentDef, s: ProjectSettings): { allowed: stri
   }
   const disallowed: string[] = [];
   for (const g of [...deniedGlobs(s), ...HOME_DENIED]) disallowed.push(`Read(${g})`, `Edit(${g})`, `Write(${g})`);
+  if (o.dataDir) disallowed.push(...dataDirDenies(o.dataDir));
   if (def.access === 'read_only') disallowed.push('Edit', 'Write', 'MultiEdit', 'NotebookEdit');
   disallowed.push(...ALWAYS_DISALLOWED);
   return { allowed: [...new Set(allowed)], disallowed };

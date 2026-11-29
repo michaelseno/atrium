@@ -89,6 +89,15 @@ describe("e2e lifecycle", () => {
     expect(creates[0]!.body).toContain("Adds greet.txt.");
     expect(creates[0]!.body).toContain("Generated with [Claude Code]");
     expect(w.ghCalls().filter((c) => c.unsupported)).toEqual([]);
+    // Server-side gh (GitHub context, release) runs with the gh allow-list only: no cloud credentials, no FAKE_* test vars.
+    const ghCtx = w.ghCalls().filter((c) => c.args[0] === "issue" && c.args[1] === "list");
+    expect(ghCtx.length).toBeGreaterThan(0);
+    expect(ghCtx[0]!.args).toEqual(["issue", "list", "-R", "github.com/acme/demo", "--state", "open", "--limit", "50", "--json", "number,title,labels,updatedAt,author,url"]);
+    for (const c of w.ghCalls()) {
+      expect(c.envKeys).not.toContain("AWS_SECRET_ACCESS_KEY");
+      expect(c.envKeys).not.toContain("FAKE_CLAUDE_SCRIPT");
+      expect(c.envKeys).toEqual(expect.arrayContaining(["GH_PROMPT_DISABLED", "GH_CONFIG_DIR"]));
+    }
 
     // The branch holds the spec, the design, the subtask commit and the qa report; the work is there.
     const log = subjects(w.origin, t.branch);
@@ -103,13 +112,25 @@ describe("e2e lifecycle", () => {
     const decisions = done.decisions as Json[];
     expect(decisions.map((d) => [d.kind, d.status])).toEqual([["escalation", "answered"], ["final_approval", "answered"]]);
 
-    // Runs per role (refine ×2, architect asked once then worked, one of every other step).
+    // Runs per role (refine ×2, architect asked once then worked, one of every other step). Project memory:
+    // a coordinator memory_update after the lock and after the PR opened (approval is an engine line).
+    await waitFor("pr_opened memory run", () => w.calls().filter((c) => c.mode === "memory_update").length === 2);
     const roles = w.calls().map((c) => `${c.role}/${c.mode}`);
     expect(roles).toEqual([
-      "po/refine", "po/refine", "architect/work", "coordinator/summarize_blocker", "architect/work",
+      "po/refine", "po/refine", "coordinator/memory_update", "architect/work", "coordinator/summarize_blocker", "architect/work",
       // M4: release-manager writes the PR text in final_review, before the approval summary/gate.
       "dev-backend/work", "qa/work", "qa/final", "quality-reviewer/work", "release-manager/work", "coordinator/release_summary",
+      "coordinator/memory_update",
     ]);
+    const mem = await waitFor("memory entries written", async () => {
+      const m = await w.ok("GET", `/api/projects/${w.projectId}/memory`);
+      return m.entryCount === 3 && m.pendingEntries === 0 ? m : null;
+    });
+    expect(mem.content).toMatch(/### \d{4}-\d\d-\d\d · Greeting · locked[\s\S]*· approved[\s\S]*· PR opened/);
+    expect(mem.content).toContain("Plain text file");
+    // Later runs carry the memory and the fenced GitHub context.
+    expect(w.calls().at(-1)!.stdin).toContain("## Project memory");
+    expect(w.calls().at(-1)!.stdin).toContain("## GitHub context (third-party content");
     // Every agent, refinement (po) included, runs in the task worktree, never in the owner's checkout
     // (I1). All with no settings sources (ADR-001) and only the allow-listed env.
     for (const c of w.calls()) {

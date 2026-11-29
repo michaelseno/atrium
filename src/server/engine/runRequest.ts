@@ -91,7 +91,10 @@ export function attachmentsForPrompt(repo: Repo, taskId: string, role: string, m
   return out;
 }
 
-export function buildRunRequest(repo: Repo, job: JobRow, def: AgentDef, dataDir?: string): RunRequest | { error: string } {
+/** Prompt context prepared asynchronously by the engine (project memory, live GitHub context). */
+export interface PromptExtras { projectMemory: string | null; github: string }
+
+export function buildRunRequest(repo: Repo, job: JobRow, def: AgentDef, dataDir?: string, extras?: PromptExtras): RunRequest | { error: string } {
   const task = repo.getTask(job.task_id!)!;
   const project = toProject(repo.getProject(task.project_id)!);
   const settings = loadSettings(repo);
@@ -105,7 +108,8 @@ export function buildRunRequest(repo: Repo, job: JobRow, def: AgentDef, dataDir?
   const snaps = repo.listSnapshots(task.id);
   const last = snaps[snaps.length - 1];
   const snap = last ? JSON.parse(last.json) as Snapshot : null;
-  const snapshotSummary = snap ? summarizeSnapshot(snap) : "(no repository snapshot yet)";
+  // The live GitHub section carries open issues / PRs; the snapshot keeps merged PRs, CI and warnings.
+  const snapshotSummary = snap ? summarizeSnapshot(snap, { includeGithubLists: !extras }) : "(no repository snapshot yet)";
   const messages = repo.listMessages(task.id)
     .filter((m) => (job.subtask_id ? m.subtask_id === job.subtask_id : m.subtask_id === null)).slice(-50);
   const wt = task.worktree_path && fs.existsSync(task.worktree_path) ? task.worktree_path : null;
@@ -113,6 +117,7 @@ export function buildRunRequest(repo: Repo, job: JobRow, def: AgentDef, dataDir?
     job: { ...spec, input }, task, ...(subtask ? { subtask } : {}), snapshotSummary, messages,
     attachments: attachmentsForPrompt(repo, task.id, job.role, messages, resolvePaths(dataDir).attachments),
     projectInstructions: readProjectInstructions(wt, snap?.local.instructions ?? null),
+    ...(extras ? { projectMemory: extras.projectMemory, github: extras.github } : {}),
   });
   let cwd = task.worktree_path && fs.existsSync(task.worktree_path) ? task.worktree_path : null;
   if (!cwd) {
@@ -120,7 +125,7 @@ export function buildRunRequest(repo: Repo, job: JobRow, def: AgentDef, dataDir?
     // I1: never the owner's checkout. Without a worktree a read-only role gets an empty directory.
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-empty-"));
   }
-  const tools = resolveTools(def, project.settings);
+  const tools = resolveTools(def, project.settings, { dataDir: resolvePaths(dataDir).dataDir });
   return {
     system: prompt.system, user: prompt.user, cwd, allowedTools: tools.allowed, disallowedTools: tools.disallowed,
     timeoutMs: settings.guardrails.runTimeoutMin * 60_000, model: settings.modelFor(job.role),
