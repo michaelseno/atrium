@@ -125,7 +125,8 @@ export class World {
       env: {
         PATH: safePath(this.nodeBin), HOME: this.home, TMPDIR: process.env.TMPDIR, LANG: process.env.LANG, USER: process.env.USER,
         SHELL: process.env.SHELL, ATRIUM_DATA_DIR: this.dataDir, ATRIUM_PORT: "0", ATRIUM_LOG_LEVEL: "warn",
-        FAKE_CLAUDE_SCRIPT: this.scriptFile, FAKE_GH_DIR: this.ghDir, ...CANARIES,
+        // GH_CONFIG_DIR: where the fake gh keeps its state (it passes Atrium's gh env allow-list; FAKE_GH_DIR does not).
+        FAKE_CLAUDE_SCRIPT: this.scriptFile, FAKE_GH_DIR: this.ghDir, GH_CONFIG_DIR: this.ghDir, ...CANARIES,
       },
     });
     this.child = child;
@@ -190,7 +191,7 @@ export class World {
   hangNextPrCreate(): void { fs.writeFileSync(path.join(this.ghDir, "hang-create"), ""); }
 
   calls(): Call[] { return readJsonl(`${this.scriptFile}.calls.jsonl`) as Call[]; }
-  ghCalls(): { args: string[]; body?: string; unsupported?: boolean }[] { return readJsonl(path.join(this.ghDir, "calls.jsonl")); }
+  ghCalls(): { args: string[]; envKeys?: string[]; body?: string; unsupported?: boolean }[] { return readJsonl(path.join(this.ghDir, "calls.jsonl")); }
   prCreates() { return this.ghCalls().filter((c) => c.args[0] === "pr" && c.args[1] === "create"); }
 
   // ---------------------------------------------------------------- HTTP
@@ -308,6 +309,8 @@ export function baseSteps(over: Record<string, Json[]> = {}, subtask: Json = SUB
     "quality-reviewer/work": [{ status: "done", summary: "ready" }],
     "coordinator/release_summary": [{ status: "done", summary: "summary", data: { summaryMarkdown: "## Ready\n\nAdds greet.txt." } }],
     "release-manager/work": [{ status: "done", summary: "pr text", data: { prTitle: "Add greeting", prBody: "Adds greet.txt." } }],
+    "coordinator/memory_update": [{ status: "done", summary: "memory", data: { memoryEntry: {
+      status: "Greeting milestone reached", decisions: ["Plain text file"], openThreads: [], resumeAt: "greet.txt" } } }],
     ...over,
   };
 }

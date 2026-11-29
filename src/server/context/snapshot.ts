@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { git } from "../git/git";
 import type { Project } from "../projects/registry";
+import { buildGhEnv } from "../runners/env";
 
 export type GhExec = (args: string[]) => Promise<{ stdout: string; code: number }>;
 
@@ -19,10 +20,10 @@ export interface Snapshot {
   warnings: string[];
 }
 
-/** Default runner: execFile (no shell). Read-only gh subcommands only. */
+/** Default runner: execFile (no shell), allow-listed env (buildGhEnv). Used by the snapshot and release. */
 export const defaultGh: GhExec = (args) =>
   new Promise((resolve) => {
-    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: 30_000 }, (err, stdout) => {
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: 30_000, env: buildGhEnv() }, (err, stdout) => {
       if (!err) return resolve({ stdout, code: 0 });
       const code = (err as { code?: unknown }).code;
       resolve({ stdout: stdout ?? "", code: typeof code === "number" ? code : 1 });
@@ -160,8 +161,14 @@ export async function buildSnapshot(project: Project, opts: { gh?: GhExec; taskT
 /** Docs paths listed in the summary; the rest are counted. */
 export const MAX_DOCS_IN_SUMMARY = 50;
 
-/** Compact text for agent prompts; hard-capped at maxChars. */
-export function summarizeSnapshot(s: Snapshot, maxChars = 6000): string {
+/**
+ * Compact text for agent prompts; hard-capped at maxChars. `includeGithubLists: false` drops the open
+ * issues / PRs lists (the prompt's live GitHub section carries them); merged PRs and CI stay.
+ */
+export function summarizeSnapshot(s: Snapshot, opts: number | { maxChars?: number; includeGithubLists?: boolean } = {}): string {
+  const o = typeof opts === "number" ? { maxChars: opts } : opts;
+  const maxChars = o.maxChars ?? 6000;
+  const lists = o.includeGithubLists ?? true;
   const L: string[] = [];
   if (s.warnings.length) L.push("## Warnings", ...s.warnings.map((w) => `- ${w}`));
   L.push("## Local", `branch: ${s.local.branch}`,
@@ -177,8 +184,10 @@ export function summarizeSnapshot(s: Snapshot, maxChars = 6000): string {
   L.push("## GitHub");
   if (!s.github.available) L.push(`unavailable: ${s.github.reason}`);
   else {
-    L.push("open PRs:", ...s.github.openPrs.map((p) => `- #${p.number} ${p.title} (${p.headRefName})`));
-    L.push("issues:", ...s.github.issues.map((i) => `- #${i.number} ${i.title}`));
+    if (lists) {
+      L.push("open PRs:", ...s.github.openPrs.map((p) => `- #${p.number} ${p.title} (${p.headRefName})`));
+      L.push("issues:", ...s.github.issues.map((i) => `- #${i.number} ${i.title}`));
+    } else L.push("(open issues and PRs: see the GitHub context section)");
     L.push("recently merged:", ...s.github.recentMergedPrs.map((p) => `- #${p.number} ${p.title}`));
     L.push("CI:", ...s.github.ci.map((c) => `- ${c.name}: ${c.status}/${c.conclusion}`));
   }
