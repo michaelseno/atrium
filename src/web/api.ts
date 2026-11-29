@@ -12,7 +12,10 @@ export interface Task {
   readyToLock: 0 | 1; warning: string | null; prUrl: string | null;
 }
 export interface Subtask {
-  id: string; taskId: string; key: string; title: string; spec: string; area: string; stage: string;
+  id: string; taskId: string; key: string; title: string;
+  /** The server returns the parsed spec object (`{description, acceptance[], ...}`); read it defensively. */
+  spec: unknown;
+  area: string; stage: string; tags?: string[];
   loopCount?: number; stepIndex?: number;
 }
 export interface Decision {

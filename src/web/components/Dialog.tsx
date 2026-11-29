@@ -2,22 +2,32 @@ import { useEffect, useId, useRef, type ReactNode } from "react";
 
 const FOCUSABLE = 'button:not(:disabled), [href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
-/** Modal dialog: focus moves in, Tab is trapped, Esc closes, focus returns to the opener. */
-export function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+/**
+ * Modal dialog: focus moves in (to `[data-autofocus]`, always the safe action), Tab is trapped, Esc closes, focus
+ * returns to the opener — or, if the opener is gone, to `fallbackFocus()`. While `busy`, Esc and backdrop clicks
+ * are ignored.
+ */
+export function Dialog({ title, onClose, children, busy = false, fallbackFocus, describedBy }: {
+  title: string; onClose: () => void; children: ReactNode; busy?: boolean;
+  fallbackFocus?: () => HTMLElement | null; describedBy?: string;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const close = useRef(onClose);
   close.current = onClose;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const fallback = useRef(fallbackFocus);
+  fallback.current = fallbackFocus;
 
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
     const node = ref.current!;
-    // Start on the safest control (the first button is the dismiss action).
     (node.querySelector<HTMLElement>("[data-autofocus]") ?? node.querySelector<HTMLElement>(FOCUSABLE) ?? node).focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        close.current();
+        if (!busyRef.current) close.current();
         return;
       }
       if (e.key !== "Tab") return;
@@ -33,13 +43,15 @@ export function Dialog({ title, onClose, children }: { title: string; onClose: (
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
-      opener?.focus();
+      if (opener && opener.isConnected && opener !== document.body) opener.focus();
+      else fallback.current?.()?.focus();
     };
   }, []);
 
   return (
-    <div className="dialog-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="dialog">
+    <div className="dialog-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget && !busyRef.current) onClose(); }}>
+      <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={describedBy} tabIndex={-1}
+        className="dialog" aria-busy={busy || undefined}>
         <h2 id={titleId}>{title}</h2>
         {children}
       </div>
