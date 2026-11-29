@@ -21,6 +21,10 @@ import { classify, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_STAGED
 import { removeAttachmentFile, resolveExisting, ULID_RE, writeAttachment } from "../attachments/store";
 import type { AttachmentRow } from "../domain/types";
 import { dto, safeParse } from "./dto";
+import { initEntryLines, MAX_MEMORY_BYTES, MemoryStore } from "../context/memory";
+import { GitHubContext } from "../context/github";
+import { toProject } from "../projects/registry";
+import { git } from "../git/git";
 import { injectTokenMeta, makeGuard } from "./guard";
 import { HEARTBEAT_MS, registerStream } from "./sse";
 
@@ -56,6 +60,10 @@ export interface ServerOptions {
   /** False until engine.recover() + start() finished: engine-backed routes answer 503 meanwhile (default: ready). */
   isReady?: () => boolean;
   logger?: FastifyServerOptions["logger"];
+  /** Shared with the engine (same per-project mutex). Default: the engine's, else a new one. */
+  memory?: MemoryStore;
+  /** Shared with the engine (same cache, single-flight and refresh throttle). Default: the engine's, else a new one. */
+  github?: GitHubContext;
 }
 
 const TASK_STAGES = ["refining", "planning", "building", "final_review", "awaiting_approval", "releasing", "pr_opened", "cancelled"] as const satisfies readonly TaskStage[];
@@ -84,6 +92,9 @@ const ApproveBody = z.object({ decisionId: z.string().min(1).max(100), reviewedS
 const TasksQuery = z.object({ stage: z.enum(TASK_STAGES).optional() });
 const DecisionsQuery = z.object({ status: z.enum(DECISION_STATUSES).optional() });
 const IdParams = z.object({ id: z.string().min(1).max(100) });
+/** PUT /api/projects/:id/memory (§8). Size and NUL are checked after the schema (413 / 400). */
+const MemoryPutBody = z.object({ content: z.string(), baseEtag: z.string().min(1).max(80) }).strict();
+const BRANCH_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._\/-]*$/;
 
 class HttpError extends Error {
   constructor(readonly statusCode: number, message: string, readonly details?: unknown) { super(message); }
@@ -115,7 +126,11 @@ export function buildServer(o: ServerOptions): FastifyInstance {
   const { repo, bus, engine } = o;
   const app = Fastify({ logger: o.logger ?? false, bodyLimit: 1024 * 1024 });
   const webDir = path.resolve(o.webDir ?? path.join(REPO_ROOT, "dist", "web"));
-  const attachmentsRoot = resolvePaths(o.dataDir ?? process.env.ATRIUM_DATA_DIR ?? "./data").attachments;
+  const paths = resolvePaths(o.dataDir ?? process.env.ATRIUM_DATA_DIR ?? "./data");
+  const attachmentsRoot = paths.attachments;
+  const shared = engine as Partial<Pick<Engine, "memory" | "github">>;
+  const memory = o.memory ?? shared.memory ?? new MemoryStore({ repo, bus, projectsDir: paths.projects });
+  const github = o.github ?? shared.github ?? new GitHubContext({ repo, bus });
 
   const port = () => o.port !== 0 ? o.port : ((app.server.address() as AddressInfo | null)?.port ?? 0);
   app.addHook("onRequest", makeGuard({ port, token: o.token, devOrigins: (o.devOrigins ?? []).map((s) => s.toLowerCase()) }));
@@ -156,6 +171,12 @@ export function buildServer(o: ServerOptions): FastifyInstance {
     return t;
   };
   const taskId = (params: unknown) => requireTask(parse(IdParams, params, "path").id).id;
+  const requireProject = (params: unknown) => {
+    const { id } = parse(IdParams, params, "path");
+    const p = repo.getProject(id);
+    if (!p) throw new HttpError(404, `project not found: ${id}`);
+    return p;
+  };
 
   // ------------------------------------------------------------ reads
 
@@ -237,6 +258,65 @@ export function buildServer(o: ServerOptions): FastifyInstance {
   });
 
   app.get("/api/agents/activity", async () => engine.agentActivity());
+
+  // ------------------------------------------------------------ project memory + GitHub context (design 2026-11-29 §8)
+
+  app.get("/api/projects/:id/memory", async (req, reply) => {
+    const p = requireProject(req.params);
+    const f = memory.read(p.id);
+    reply.header("cache-control", "no-store");
+    return {
+      exists: f.exists, content: f.content, etag: f.etag, sizeBytes: f.sizeBytes, updatedAt: f.updatedAt,
+      entryCount: memory.entryCount(f.content), pendingEntries: repo.listPendingMemoryEntries(p.id).length,
+      path: memory.paths(p.id).file,
+    };
+  });
+
+  app.put("/api/projects/:id/memory", async (req, reply) => {
+    const p = requireProject(req.params);
+    const b = parse(MemoryPutBody, req.body, "body");
+    if (Buffer.byteLength(b.content, "utf8") > MAX_MEMORY_BYTES) throw new HttpError(413, `memory is larger than ${MAX_MEMORY_BYTES / 1024} KiB`);
+    if (b.content.includes("\0")) throw new HttpError(400, "invalid body", [{ path: "content", message: "must not contain NUL characters" }]);
+    const r = await memory.write(p.id, b.content, b.baseEtag);
+    if (!r.ok) return reply.code(409).send({ error: "memory changed", current: r.current });
+    if (r.changed) req.log.info({ projectId: p.id, bytes: Buffer.byteLength(b.content, "utf8") }, "project memory edited");
+    return { etag: r.etag, updatedAt: r.updatedAt };
+  });
+
+  app.post("/api/projects/:id/memory/init", async (req, reply) => {
+    const row = requireProject(req.params);
+    const cur = memory.read(row.id);
+    if (cur.exists && cur.content.trim()) throw new HttpError(409, "memory already exists");
+    const project = toProject(row);
+    const branch = project.settings.defaultBranch;
+    let commits: string[] = [];
+    if (BRANCH_ARG_RE.test(branch)) {
+      const r = await git(project.path, ["log", "--format=%h %s", "-n", "15", branch, "--"]).catch(() => null);
+      if (r?.code === 0) commits = r.stdout.split("\n").filter(Boolean).map((l) => l.slice(0, 130));
+    }
+    const gh = await github.get(row).catch(() => null); // refreshes once when older than the TTL
+    const lines = initEntryLines({ project: row, defaultBranch: branch, tasks: repo.listTasks({ projectId: row.id }), commits, github: gh });
+    const r = await memory.seed(row, lines);
+    if (!r.ok) throw new HttpError(409, r.error);
+    req.log.info({ projectId: row.id }, "project memory initialized");
+    return reply.code(201).send({ etag: r.etag });
+  });
+
+  app.get("/api/projects/:id/github", async (req, reply) => {
+    const p = requireProject(req.params);
+    reply.header("cache-control", "no-store");
+    return github.status(p);
+  });
+
+  app.post("/api/projects/:id/github/refresh", async (req, reply) => {
+    const p = requireProject(req.params);
+    const r = await github.refresh(p);
+    if ("retryAfterSec" in r) {
+      return reply.code(429).header("retry-after", String(r.retryAfterSec)).send({ error: "GitHub was refreshed moments ago; try again shortly", retryAfterSec: r.retryAfterSec });
+    }
+    reply.header("cache-control", "no-store");
+    return r;
+  });
 
   registerStream(app, bus, o.heartbeatMs ?? HEARTBEAT_MS);
 

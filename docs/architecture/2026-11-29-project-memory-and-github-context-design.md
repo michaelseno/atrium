@@ -178,7 +178,7 @@ New: `src/server/db/migrations/006_project_memory_github.sql`, `src/server/conte
 - **Prompt injection (issue/PR text, persisted memory):** both sections fenced with the nonce, explicit "third-party/data" headings, `RESULT_CONTRACT` already lists issue/PR text as data. Memory entries are structured fields rendered by the engine (no raw agent Markdown), sanitised and length-capped, so injected text cannot forge headings, markers or fences; the owner can review/edit, and `history/` allows rollback. Residual: a summarised issue can still carry misleading *content* into later prompts — accepted, visible to the owner.
 - **Command injection:** `execFile`, no shell, four fixed argv templates; repo and numbers regex/integer-validated; values never start with `-`.
 - **Auth scope:** `gh` runs with the owner's login (full scopes) but only read subcommands are reachable in code; agents never receive `GH_TOKEN` or gh config (`~/.config/gh/**` already denied). Optional hardening: owner sets a fine-grained read-only `GH_TOKEN` in Atrium's environment (§16 Q4).
-- **Data-dir integrity:** `Write`/`Edit` are not confined to the worktree (ADR-002), so `resolveTools` adds `Write(<data>/**)`, `Edit(<data>/**)` denies for every role. Memory is readable by agents (like attachments): owner must not put secrets in it (UI hint).
+- **Data-dir integrity:** `Write`/`Edit` are not confined to the worktree (ADR-002), so `resolveTools` adds `Write`/`Edit` denies for the data dir's own state (`projects/`, `attachments/`, `prompts/`, `claude-config/`, `atrium.db*`, `atrium.lock*`; not `worktrees/`, which write roles need) for every role. Memory is readable by agents (like attachments): owner must not put secrets in it (UI hint).
 - **API:** token on PUT/POST; strict zod bodies; 256 KiB cap under the 1 MiB global body limit; path built only from validated `projectId`; 30 s refresh throttle limits gh abuse from a compromised page; GET responses `Cache-Control: no-store`.
 
 ## 13. Reliability
@@ -187,7 +187,7 @@ New: `src/server/db/migrations/006_project_memory_github.sql`, `src/server/conte
 - File safety: temp + rename + dir fsync; backup before every overwrite; etag checks for owner PUT and external edits; per-project mutex shared by engine and routes.
 - GitHub: 15 s timeout per call, single-flight, stale fallback, no retries inside a job start (next start retries after TTL).
 - Observability: events `memory_entry_recorded`, `memory_update_failed`, `memory_edited`, `memory_written` (entry id, bytes), `github_refresh` (status, ms, counts; no content).
-- Usage: +2 runs per released task (locked, pr_opened), +1 per cancelled task that had runs, 0 for approvals, send-back loops and init. On a ~15-run task that is ~13 % more runs; memory runs count toward the 20/task cap (§16 Q1).
+- Usage: +2 runs per released task (locked, pr_opened), +1 per cancelled task that had runs, 0 for approvals, send-back loops and init. On a ~15-run task that is ~13 % more runs; memory runs are exempt from the 20/task cap but count toward 25/5h and 150/week (§16 Q1).
 
 ## 14. Dependencies
 
@@ -198,13 +198,14 @@ No new npm packages. Requires `gh` on `PATH` and logged in (already assumed by s
 - Technical assumptions requiring confirmation: the memory file stays under the Atrium data dir (`./data` is gitignored) rather than a configurable vault path (Q3); "approved" needs no agent summary because `pr_opened` follows within seconds and its run covers both; the `locked` entry is an agent run (Q2).
 - `parseGithubRepo` results for existing projects (RCP) pass the stricter regex; projects that fail show `none` with the reason in the UI.
 
-## 16. Risks / Open questions (owner)
+## 16. Risks / Open questions (owner) — answered 2026-11-29 (binding)
 
-1. Should `memory_update` runs be exempt from the per-task cap (20/5h) while still counting toward 25/5h and 150/week? Otherwise a task near its cap can delay its own next pipeline step.
-2. `locked` entry: coordinator run (default, captures refinement decisions) or a deterministic line from the spec title (saves one run per task)?
-3. Keep memory at `<data>/projects/<id>/memory.md`, or allow an `ATRIUM_MEMORY_DIR` (e.g. inside your Obsidian vault)?
-4. Is the owner's full `gh` login acceptable for server reads, or will you provide a fine-grained read-only `GH_TOKEN` for Atrium?
+1. **Per-task cap:** `memory_update` runs are **exempt** from the per-task cap (20/5h): they are neither checked against it nor counted in it, so a task near its cap is not delayed by its own memory runs. They still count toward 25/5h and 150/week (`engine/usage.ts`).
+2. **`locked` entry:** written by a **coordinator run** (the default; captures refinement decisions).
+3. **Location:** memory stays at `<data>/projects/<projectId>/memory.md`; no configurable folder (`ATRIUM_MEMORY_DIR` is not implemented).
+4. **gh auth:** server-side `gh` uses the owner's **existing gh login** through the allow-listed env (`buildGhEnv`), only the four fixed read-only commands; agents never get `gh`. A fine-grained read-only `GH_TOKEN` remains optional hardening.
 - Risks: memory growth beyond the prompt budget silently drops old context (mitigated by marker + owner pruning); GitHub rate limits on large accounts (cache + throttle); entries written from stale knowledge if a task's worktree was removed (coordinator falls back to DB messages).
+- Implementation note (B4): the `Write`/`Edit` deny cannot be `<data>/**` because task worktrees live under `<data>/worktrees/`; it covers the data dir's own state instead (`projects/`, `attachments/`, `prompts/`, `claude-config/`, `atrium.db*`, `atrium.lock*`). See ADR-002.
 
 ## 17. Implementation notes (task split)
 

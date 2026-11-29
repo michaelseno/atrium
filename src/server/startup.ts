@@ -17,6 +17,8 @@ import { ClaudeCliRunner } from "./runners/claudeCli";
 import type { Runner } from "./runners/types";
 import { resolvePaths } from "./config";
 import { sweep } from "./attachments/store";
+import { MemoryStore } from "./context/memory";
+import { GitHubContext } from "./context/github";
 import { buildServer, listenConfig } from "./api/routes";
 import { devModeWarnings, resolveControlToken, resolveDevOrigins } from "./api/guard";
 
@@ -133,10 +135,13 @@ export async function startAtrium(env: Record<string, string | undefined>, o: { 
     const repo = new Repo(db);
     const bus = new EventBus(db);
     const runner = o.runner ?? new ClaudeCliRunner({ isolation, configDir: paths.claudeConfigDir, promptDir: paths.promptDir });
-    engine = new Engine({ repo, bus, runner, dataDir: paths.dataDir });
+    // One MemoryStore / GitHubContext shared by the engine and the routes (one file mutex, one gh cache).
+    const memory = new MemoryStore({ repo, bus, projectsDir: paths.projects });
+    const github = new GitHubContext({ repo, bus });
+    engine = new Engine({ repo, bus, runner, dataDir: paths.dataDir, memory, github });
     let ready = false;
     app = buildServer({
-      repo, bus, engine, dataDir: paths.dataDir, port: listen.port, token, devOrigins, isReady: () => ready,
+      repo, bus, engine, memory, github, dataDir: paths.dataDir, port: listen.port, token, devOrigins, isReady: () => ready,
       logger: { level: env.ATRIUM_LOG_LEVEL ?? "info" },
     });
 
