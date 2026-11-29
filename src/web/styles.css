@@ -1,9 +1,10 @@
-/* Atrium design tokens (spec §11). Light is the default; dark applies only via [data-theme="dark"]. */
+/* Atrium design tokens (spec §11). Light is the default; dark applies only via [data-theme="dark"].
+   --border-strong and --idle-solid are non-text UI indicators: kept ≥ 3:1 against --surface and --ground (§12). */
 :root,
 :root[data-theme="light"] {
   color-scheme: light;
   --ground: #f6f6f3; --surface: #ffffff; --surface-2: #f6f6f3;
-  --border: #e5e5df; --border-strong: #dcdcd4; --divider: #efefe9;
+  --border: #e5e5df; --border-strong: #888b94; --divider: #efefe9;
   --ink: #17181c; --ink-2: #33363f; --ink-muted: #4a4d57; --ink-subtle: #5c606b; --ink-faint: #6a6e79;
   --accent: #3451c7; --accent-hover: #22389a; --accent-solid: #3451c7; --on-accent: #ffffff; --accent-soft: #e8ecfb;
   --nav-active: #eef0f8; --ink-button: #17181c; --on-ink-button: #ffffff; --focus: #3451c7;
@@ -12,7 +13,7 @@
   --working-ink: #1f6e49; --working-bg: #e6f4ec; --working-solid: #1f8a5b;
   --queued-ink: #3d4fa0; --queued-bg: #e8ecfb; --queued-solid: #7d8fdc;
   --waiting-ink: #3b4556; --waiting-bg: #edf0f4; --waiting-solid: #8b93a3;
-  --idle-ink: #5c606b; --idle-bg: #f1f1ee; --idle-solid: #b9bcc4;
+  --idle-ink: #5c606b; --idle-bg: #f1f1ee; --idle-solid: #868a93;
   --needs-ink: #7a4600; --needs-bg: #fff8ec; --needs-body: #7a5a24; --needs-solid: #c46a00;
   --needs-badge: #9a5300; --on-needs-badge: #ffffff; --needs-border: #f0d7a8; --needs-card-border: #ecdcbc;
   --done-ink: #155c3c; --done-bg: #e3f1e9; --done-solid: #155c3c;
@@ -26,7 +27,7 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
   --ground: #111215; --surface: #18191d; --surface-2: #1f2025;
-  --border: #2a2c33; --border-strong: #3a3d46; --divider: #24262c;
+  --border: #2a2c33; --border-strong: #686c77; --divider: #24262c;
   --ink: #ececef; --ink-2: #d2d4da; --ink-muted: #b4b7c0; --ink-subtle: #9a9ea9; --ink-faint: #9a9ea9;
   --accent: #8fa2ff; --accent-hover: #b3c0ff; --accent-solid: #8fa2ff; --on-accent: #0d0e12; --accent-soft: #1c2140;
   --nav-active: #23283f; --ink-button: #ececef; --on-ink-button: #17181c; --focus: #8fa2ff;
@@ -35,7 +36,7 @@
   --working-ink: #5fd39b; --working-bg: #12291e; --working-solid: #3fbf80;
   --queued-ink: #aab7ff; --queued-bg: #1c2140; --queued-solid: #7d8fdc;
   --waiting-ink: #c3cad6; --waiting-bg: #23272f; --waiting-solid: #8b93a3;
-  --idle-ink: #a9adb7; --idle-bg: #1f2025; --idle-solid: #5a5e68;
+  --idle-ink: #a9adb7; --idle-bg: #1f2025; --idle-solid: #6e727d;
   --needs-ink: #f2b25c; --needs-bg: #2a2010; --needs-body: #f2b25c; --needs-solid: #f2b25c;
   --needs-badge: #f2b25c; --on-needs-badge: #1a1206; --needs-border: #4a3714; --needs-card-border: #4a3714;
   --done-ink: #7fd8a6; --done-bg: #13281d; --done-solid: #7fd8a6;

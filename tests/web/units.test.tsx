@@ -160,6 +160,30 @@ describe("cross-cutting guards", () => {
     expect(css).toMatch(/:root\[data-theme="dark"\]/);
     expect(css).not.toMatch(/prefers-color-scheme/);
   });
+  it("non-text indicators --border-strong and --idle-solid reach ≥ 3:1 against surface and ground in both themes", () => {
+    const css = fs.readFileSync("src/web/styles.css", "utf8");
+    const block = (sel: RegExp) => { const m = sel.exec(css); expect(m).not.toBeNull(); return m![1]!; };
+    const light = block(/:root,\s*:root\[data-theme="light"\]\s*\{([^}]*)\}/);
+    const dark = block(/:root\[data-theme="dark"\]\s*\{([^}]*)\}/);
+    const token = (b: string, name: string) => {
+      const m = new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`).exec(b);
+      expect(m, name).not.toBeNull();
+      return m![1]!;
+    };
+    const lum = (hex: string) => {
+      const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+        .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)) as [number, number, number];
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const ratio = (a: string, b: string) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p) as [number, number]; return (x + 0.05) / (y + 0.05); };
+    for (const b of [light, dark]) {
+      for (const fg of ["--border-strong", "--idle-solid"]) {
+        for (const bg of ["--surface", "--ground"]) {
+          expect(ratio(token(b, fg), token(b, bg)), `${fg} on ${bg}`).toBeGreaterThanOrEqual(3);
+        }
+      }
+    }
+  });
   it("localStorage keys are limited to the allowed set", () => {
     const src = files("src/web").filter((f) => /\.tsx?$/.test(f)).map((f) => fs.readFileSync(f, "utf8")).join("\n");
     const keys = new Set(src.match(/"atrium\.[a-zA-Z.]+"/g));
