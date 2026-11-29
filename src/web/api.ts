@@ -33,9 +33,16 @@ export interface Run {
   rawOutput: string | null; status: string; modelObserved?: string | null;
 }
 export interface TaskEvent { id: number; taskId: string | null; type: string; payload: unknown; createdAt: string }
+export type AttachmentKind = "text" | "image" | "pdf";
+/** A file attached to a sent chat message (timeline `message.attachments`). */
+export interface AttachmentRef { id: string; name: string; kind: AttachmentKind; mime: string; sizeBytes: number }
+/** Result of a staged upload (not yet sent with a message). */
+export interface StagedAttachment extends AttachmentRef { createdAt: string }
 export interface Message {
   id: string; taskId: string; subtaskId: string | null; kind: string; fromRole: string; toRole: string | null;
   body: string; createdAt: string;
+  /** The server always sends it on timeline messages (empty when none); optional only so older fixtures type-check. */
+  attachments?: AttachmentRef[];
 }
 export type TimelineItem =
   | { source: "event"; at: string; event: TaskEvent }
@@ -98,8 +105,41 @@ export const createTask = (b: { projectId: string; title: string; idea: string }
 export const getTask = (id: string) => request<TaskDetail>("GET", `/api/tasks/${enc(id)}`);
 export const getTimeline = (id: string) =>
   request<{ items: TimelineItem[] }>("GET", `/api/tasks/${enc(id)}/timeline`).then((r) => r.items);
-export const sendMessage = (id: string, text: string) =>
-  request<{ ok: true }>("POST", `/api/tasks/${enc(id)}/messages`, { text });
+/** `attachmentIds` are staged uploads of this task (max 5); `text` may be empty only when ids are given. */
+export const sendMessage = (id: string, text: string, attachmentIds: string[] = []) =>
+  request<{ ok: true }>("POST", `/api/tasks/${enc(id)}/messages`, attachmentIds.length ? { text, attachmentIds } : { text });
+
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
+/** Extensions the server accepts (it still validates the content). */
+export const ATTACHMENT_EXTENSIONS = [
+  "md", "txt", "log", "json", "csv", "yaml", "yml", "xml",
+  "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rb", "go", "rs", "java", "kt", "swift", "c", "h", "cpp", "hpp", "cs",
+  "php", "sh", "sql", "html", "css", "scss", "toml", "ini", "png", "jpg", "jpeg", "webp", "gif", "pdf",
+] as const;
+
+/** Stage one file (raw bytes, `application/octet-stream`). Rejects with ApiError (413 too large, 415 type/content, 409 not refining or too many staged). */
+export async function uploadAttachment(taskId: string, file: File): Promise<StagedAttachment> {
+  const res = await fetch(`/api/tasks/${enc(taskId)}/attachments?name=${enc(file.name)}`, {
+    method: "POST",
+    headers: { "X-Atrium-Token": token, "Content-Type": "application/octet-stream" },
+    body: file,
+  });
+  let json: unknown = null;
+  try { json = await res.json(); } catch { /* non-JSON body */ }
+  if (!res.ok) throw new ApiError(res.status, (json as { error?: string } | null)?.error ?? `Request failed (${res.status})`);
+  return (json as { attachment: StagedAttachment }).attachment;
+}
+/** Remove a staged (unsent) upload. A 404 means it is already gone; treat as done. */
+export async function deleteAttachment(taskId: string, attachmentId: string): Promise<void> {
+  const res = await fetch(`/api/tasks/${enc(taskId)}/attachments/${enc(attachmentId)}`, { method: "DELETE", headers: { "X-Atrium-Token": token } });
+  if (res.ok) return;
+  let json: unknown = null;
+  try { json = await res.json(); } catch { /* non-JSON body */ }
+  throw new ApiError(res.status, (json as { error?: string } | null)?.error ?? `Request failed (${res.status})`);
+}
+/** URL for `<img src>` / `<a href>`; GET needs no token. PDFs are served as a download. */
+export const attachmentUrl = (attachmentId: string) => `/api/attachments/${enc(attachmentId)}/content`;
 export const lockTask = (id: string) => request<{ ok: true }>("POST", `/api/tasks/${enc(id)}/lock`);
 export const cancelTask = (id: string) => request<{ ok: true }>("POST", `/api/tasks/${enc(id)}/cancel`);
 export const listOpenDecisions = () =>
