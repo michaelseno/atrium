@@ -66,7 +66,8 @@ export interface AgentActivity {
 }
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  /** `body`: the parsed JSON error body (e.g. 409 `current` on a memory conflict, 429 `retryAfterSec`). */
+  constructor(public status: number, message: string, public body?: unknown) {
     super(message);
     this.name = "ApiError";
   }
@@ -153,3 +154,90 @@ export const sendBack = (id: string, notes: string) => request<{ ok: true }>("PO
 export const answerDecision = (id: string, answer: string) =>
   request<{ ok: true }>("POST", `/api/decisions/${enc(id)}/answer`, { answer });
 export const getRun = (id: string) => request<{ run: Run }>("GET", `/api/runs/${enc(id)}`).then((r) => r.run);
+
+// ---------------------------------------------------------------- project memory + GitHub context
+// (design 2026-11-29-project-memory-and-github-context-design.md §8)
+
+/** Owner edit limit for project memory (UTF-8 bytes); larger saves are refused with 413. */
+export const MAX_MEMORY_BYTES = 256 * 1024;
+/** `etag` of a project without a memory file. */
+export const EMPTY_MEMORY_ETAG = "empty";
+
+/**
+ * Like request() (same token header on mutations), but keeps the parsed error body on the ApiError
+ * (409 `current`, 429 `retryAfterSec`) and supports PUT. request() itself is pinned (X4).
+ */
+async function requestWithBody<T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (method !== "GET") {
+    headers["X-Atrium-Token"] = token;
+    headers["Content-Type"] = "application/json";
+  }
+  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  let json: unknown = null;
+  try { json = await res.json(); } catch { /* non-JSON body */ }
+  if (!res.ok) throw new ApiError(res.status, (json as { error?: string } | null)?.error ?? `Request failed (${res.status})`, json ?? undefined);
+  return json as T;
+}
+
+export interface ProjectMemory {
+  exists: boolean;
+  /** Full Markdown ("" when absent). */
+  content: string;
+  /** Pass back as `baseEtag` when saving. "empty" when the file does not exist. */
+  etag: string;
+  sizeBytes: number;
+  updatedAt: string | null;
+  /** `### ` entries under `## Log`. */
+  entryCount: number;
+  /** Entries recorded but not yet written to the file ("1 entry waiting to be written"). */
+  pendingEntries: number;
+  /** Absolute file path (to open in Obsidian / copy). */
+  path: string;
+}
+export interface SavedMemory { etag: string; updatedAt: string | null }
+
+export type GitHubContextStatus = "ok" | "stale" | "unavailable" | "none";
+export interface GitHubIssue { number: number; title: string; labels: string[]; updatedAt: string; author: string | null; url: string }
+export interface GitHubPr { number: number; title: string; headRefName: string; isDraft: boolean; updatedAt: string; author: string | null; url: string }
+export interface GitHubContext {
+  /** ok: fresh fetch; stale: last fetch failed, data from `fetchedAt` (< 24 h); unavailable: no usable data; none: no GitHub repo (hide the line). */
+  status: GitHubContextStatus;
+  /** Time of the last SUCCESSFUL fetch. */
+  fetchedAt: string | null;
+  /** Why the last attempt failed (stale / unavailable) or why there is no repo (none). */
+  reason: string | null;
+  openIssueCount: number;
+  openPrCount: number;
+  /** True when a list hit the 50-item limit: show "50+". */
+  countsCapped: boolean;
+  issues: GitHubIssue[];
+  prs: GitHubPr[];
+}
+
+export const getProjectMemory = (projectId: string) => requestWithBody<ProjectMemory>("GET", `/api/projects/${enc(projectId)}/memory`);
+/**
+ * Save the owner's edit. Rejects with ApiError: 409 when the file changed since `baseEtag` (use
+ * `memoryConflictOf(err)` for the current content/etag), 413 over MAX_MEMORY_BYTES, 400 invalid body.
+ */
+export const saveProjectMemory = (projectId: string, content: string, baseEtag: string) =>
+  requestWithBody<SavedMemory>("PUT", `/api/projects/${enc(projectId)}/memory`, { content, baseEtag });
+/** Deterministic seed (no agent run). 409 when memory already exists. */
+export const initProjectMemory = (projectId: string) => requestWithBody<{ etag: string }>("POST", `/api/projects/${enc(projectId)}/memory/init`);
+/** Cached GitHub context (never triggers a fetch). */
+export const getGitHubContext = (projectId: string) => requestWithBody<GitHubContext>("GET", `/api/projects/${enc(projectId)}/github`);
+/** Forced fetch. 429 when refreshed < 30 s ago (use `retryAfterOf(err)` for the seconds to wait). */
+export const refreshGitHubContext = (projectId: string) => requestWithBody<GitHubContext>("POST", `/api/projects/${enc(projectId)}/github/refresh`);
+
+/** The server's current memory when a save failed with 409, else null. */
+export function memoryConflictOf(e: unknown): { content: string; etag: string } | null {
+  if (!(e instanceof ApiError) || e.status !== 409) return null;
+  const cur = (e.body as { current?: { content?: unknown; etag?: unknown } } | undefined)?.current;
+  return cur && typeof cur.content === "string" && typeof cur.etag === "string" ? { content: cur.content, etag: cur.etag } : null;
+}
+/** Seconds to wait when a refresh was throttled (429), else null. */
+export function retryAfterOf(e: unknown): number | null {
+  if (!(e instanceof ApiError) || e.status !== 429) return null;
+  const n = (e.body as { retryAfterSec?: unknown } | undefined)?.retryAfterSec;
+  return typeof n === "number" && Number.isFinite(n) ? n : null;
+}
