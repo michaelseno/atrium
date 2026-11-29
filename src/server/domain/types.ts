@@ -3,7 +3,7 @@ export type Role = 'coordinator'|'po'|'architect'|'uiux'|'dev-backend'|'dev-fron
 export type TaskStage = 'refining'|'planning'|'building'|'final_review'
   |'awaiting_approval'|'releasing'|'pr_opened'|'cancelled';
 export type SubtaskStage = 'pending'|'in_progress'|'done'|'escalated';
-export type JobMode = 'refine'|'work'|'answer'|'final'|'replan'|'summarize_blocker'|'release_summary';
+export type JobMode = 'refine'|'work'|'answer'|'final'|'replan'|'summarize_blocker'|'release_summary'|'memory_update';
 export type JobStatus = 'queued'|'running'|'waiting_runner'|'done'|'failed';
 export interface Finding { severity: 'blocker'|'major'|'minor'; message: string; file?: string }
 export interface AgentResult {
@@ -50,3 +50,6 @@ export interface EventRow { id: number; task_id: string | null; type: string; pa
 export interface SnapshotRow { id: string; task_id: string; phase: string; json: string; created_at: string }
 export interface RunnerStateRow { runner: string; paused_until: string | null; backoff_level: number }
 export interface PendingEffectRow { id: string; task_id: string; job_id: string | null; payload_json: string; status: 'pending'|'done'|'failed'|'cancelled'; error: string | null; created_at: string; finished_at: string | null }
+export type MemoryTrigger = 'locked'|'approved'|'pr_opened'|'cancelled'|'init';
+export interface MemoryEntryRow { id: string; project_id: string; task_id: string | null; job_id: string | null; trigger: MemoryTrigger; source: 'agent'|'engine'; body_md: string; status: 'pending'|'applied'; created_at: string; applied_at: string | null }
+export interface GithubContextRow { project_id: string; status: 'ok'|'error'; attempted_at: string; last_ok_at: string | null; error: string | null; issues_json: string; prs_json: string }
