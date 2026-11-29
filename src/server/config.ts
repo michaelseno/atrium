@@ -55,6 +55,7 @@ export interface Paths {
   dataDir: string;
   dbFile: string;
   worktrees: string;
+  attachments: string;
   promptDir: string;
   claudeConfigDir: string;
   agentsDir: string;
@@ -66,6 +67,7 @@ export function resolvePaths(dataDir: string = process.env.ATRIUM_DATA_DIR ?? ".
     dataDir: d,
     dbFile: path.join(d, "atrium.db"),
     worktrees: path.join(d, "worktrees"),
+    attachments: path.join(d, "attachments"),
     promptDir: path.join(d, "prompts"),
     claudeConfigDir: path.join(d, "claude-config"),
     agentsDir: path.join(REPO_ROOT, "agents"),

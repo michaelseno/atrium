@@ -1,7 +1,7 @@
 import { monotonicFactory } from "ulid";
 import type { Db } from "./connection";
 import type {
-  DecisionCard, DecisionRow, EventRow, JobMode, JobRow, JobSpec, JobStatus, MessageRow, PendingEffectRow, ProjectRow, ProjectSettings,
+  AttachmentRow, DecisionCard, DecisionRow, EventRow, JobMode, JobRow, JobSpec, JobStatus, MessageRow, PendingEffectRow, ProjectRow, ProjectSettings,
   Role, RunnerStateRow, RunRow, SnapshotRow, SubtaskRow, SubtaskSpec, SubtaskStage, TaskRow, TaskStage,
 } from "../domain/types";
 
@@ -153,6 +153,39 @@ export class Repo {
   }
   listMessages(taskId: string): MessageRow[] {
     return this.db.prepare("SELECT * FROM messages WHERE task_id = ? ORDER BY created_at, id").all(taskId) as MessageRow[];
+  }
+
+  // attachments (chat uploads; message_id NULL = staged)
+  newAttachmentId(): string { return ulid(); }
+  insertAttachment(i: { id: string; taskId: string; name: string; kind: AttachmentRow["kind"]; mime: string; ext: string; sizeBytes: number; sha256: string }): AttachmentRow {
+    this.db.prepare("INSERT INTO attachments(id,task_id,name,kind,mime,ext,size_bytes,sha256,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(i.id, i.taskId, i.name, i.kind, i.mime, i.ext, i.sizeBytes, i.sha256, now());
+    return this.getAttachment(i.id)!;
+  }
+  getAttachment(id: string): AttachmentRow | undefined {
+    return this.db.prepare("SELECT * FROM attachments WHERE id = ?").get(id) as AttachmentRow | undefined;
+  }
+  /** Claimed (sent) attachments of a task, oldest first; staged ones are excluded. */
+  listAttachments(taskId: string): AttachmentRow[] {
+    return this.db.prepare("SELECT * FROM attachments WHERE task_id = ? AND message_id IS NOT NULL ORDER BY id").all(taskId) as AttachmentRow[];
+  }
+  countStagedAttachments(taskId: string): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE task_id = ? AND message_id IS NULL").get(taskId) as { n: number }).n;
+  }
+  /** Attach staged rows of `taskId` to `messageId`; returns how many were claimed (caller compares with ids.length). */
+  claimAttachments(taskId: string, messageId: string, ids: string[], claimedAt: string = now()): number {
+    if (ids.length === 0) return 0;
+    const q = ids.map(() => "?").join(",");
+    return this.db.prepare(`UPDATE attachments SET message_id = ?, claimed_at = ? WHERE task_id = ? AND message_id IS NULL AND id IN (${q})`)
+      .run(messageId, claimedAt, taskId, ...ids).changes;
+  }
+  deleteAttachment(id: string): void {
+    this.db.prepare("DELETE FROM attachments WHERE id = ?").run(id);
+  }
+  /** Staged rows created before `before`, or whose task is no longer refining. */
+  listStaleStaged(before: string): AttachmentRow[] {
+    return this.db.prepare(`SELECT a.* FROM attachments a JOIN tasks t ON t.id = a.task_id
+      WHERE a.message_id IS NULL AND (a.created_at < ? OR t.stage <> 'refining') ORDER BY a.id`).all(before) as AttachmentRow[];
   }
 
   // decisions

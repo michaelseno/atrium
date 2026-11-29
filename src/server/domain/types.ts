@@ -43,6 +43,8 @@ export interface JobRow { id: string; task_id: string | null; subtask_id: string
 export interface RunRow { id: string; job_id: string; runner: string; prompt_version: string | null; started_at: string; ended_at: string | null; exit_code: number | null; raw_output: string | null; result_json: string | null; usage_json: string | null; status: string;
   model_requested?: string | null; model_observed?: string | null; cli_version?: string | null; policy_version?: string | null }
 export interface MessageRow { id: string; task_id: string; subtask_id: string | null; kind: string; from_role: string | null; to_role: string | null; body: string; created_at: string }
+export type AttachmentKind = 'text' | 'image' | 'pdf';
+export interface AttachmentRow { id: string; task_id: string; message_id: string | null; name: string; kind: AttachmentKind; mime: string; ext: string; size_bytes: number; sha256: string; created_at: string; claimed_at: string | null }
 export interface DecisionRow { id: string; task_id: string; subtask_id: string | null; kind: string; card_json: string; status: string; answer_json: string | null; created_at: string; answered_at: string | null; resume_job_json?: string | null; reviewed_sha?: string | null }
 export interface EventRow { id: number; task_id: string | null; type: string; payload_json: string; created_at: string }
 export interface SnapshotRow { id: string; task_id: string; phase: string; json: string; created_at: string }
