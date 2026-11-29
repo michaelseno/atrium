@@ -9,6 +9,7 @@ import type { AttachmentRow } from "../domain/types";
 
 export const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const EXT_RE = /^[a-z0-9]{1,8}$/;
+const ORPHAN_NAME_RE = /^([0-9A-HJKMNP-TV-Z]{26})\.[a-z0-9]{1,8}(\.part)?$/;
 export const STAGED_MAX_AGE_MS = 24 * 3600_000;
 export const ORPHAN_MIN_AGE_MS = 3600_000;
 
@@ -61,18 +62,22 @@ export function sweep(repo: Repo, root: string, now: Date = new Date()): SweepRe
   let taskDirs: string[] = [];
   try { taskDirs = fs.readdirSync(root); } catch { return { staleRows, orphanFiles }; }
   for (const td of taskDirs) {
+    // Only real (non-symlink) ULID-named directories are descended into.
+    if (!ULID_RE.test(td)) continue;
     const dir = path.join(root, td);
+    try { if (!fs.lstatSync(dir).isDirectory()) continue; } catch { continue; }
     let entries: string[];
     try { entries = fs.readdirSync(dir); } catch { continue; }
     for (const f of entries) {
+      const m = ORPHAN_NAME_RE.exec(f);
+      if (!m) continue; // never touch anything that is not one of our files
       const file = path.join(dir, f);
       try {
         const st = fs.lstatSync(file);
+        if (!st.isFile() && !st.isSymbolicLink()) continue;
         if (now.getTime() - st.mtimeMs <= ORPHAN_MIN_AGE_MS) continue;
-        const stem = f.split(".")[0] ?? "";
-        const hasRow = !f.endsWith(".part") && ULID_RE.test(stem) && repo.getAttachment(stem) !== undefined;
-        if (hasRow) continue;
-        fs.rmSync(file, { force: true, recursive: st.isDirectory() });
+        if (!f.endsWith(".part") && repo.getAttachment(m[1]!) !== undefined) continue;
+        fs.unlinkSync(file);
         orphanFiles++;
       } catch { /* raced with another delete */ }
     }

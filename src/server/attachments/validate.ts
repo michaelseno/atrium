@@ -28,7 +28,7 @@ export interface Rejected { error: string }
 export function sanitizeName(raw: string): string | null {
   let s = raw.normalize("NFC");
   s = s.slice(Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\")) + 1);
-  s = s.replace(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, "").trim();
+  s = s.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩؜﻿]/g, "").trim();
   if (s === "" || s === "." || s === "..") return null;
   if (s.length > 200) {
     const dot = s.lastIndexOf(".");

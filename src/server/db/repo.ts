@@ -162,6 +162,10 @@ export class Repo {
       .run(i.id, i.taskId, i.name, i.kind, i.mime, i.ext, i.sizeBytes, i.sha256, now());
     return this.getAttachment(i.id)!;
   }
+  /** Insert unless the task already has `maxStaged` unsent attachments (check + insert in one transaction). Returns undefined when full. */
+  insertAttachmentIfRoom(i: Parameters<Repo["insertAttachment"]>[0], maxStaged: number): AttachmentRow | undefined {
+    return this.db.transaction(() => this.countStagedAttachments(i.taskId) >= maxStaged ? undefined : this.insertAttachment(i))();
+  }
   getAttachment(id: string): AttachmentRow | undefined {
     return this.db.prepare("SELECT * FROM attachments WHERE id = ?").get(id) as AttachmentRow | undefined;
   }

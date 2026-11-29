@@ -266,6 +266,7 @@ export function buildServer(o: ServerOptions): FastifyInstance {
   // Raw-bytes upload (no multipart): an encapsulated plugin gives this route its own octet-stream parser
   // and a 10 MiB limit while the app-wide limit stays 1 MiB. Hooks and the error handler are inherited.
   app.register(async (scope) => {
+    scope.removeAllContentTypeParsers(); // anything but octet-stream is refused (415) before it is parsed
     scope.addContentTypeParser("application/octet-stream", { parseAs: "buffer", bodyLimit: MAX_ATTACHMENT_BYTES }, (_req, body, done) => done(null, body));
     scope.post("/api/tasks/:id/attachments", { bodyLimit: MAX_ATTACHMENT_BYTES }, async (req, reply) => {
       const id = taskId(req.params);
@@ -288,10 +289,14 @@ export function buildServer(o: ServerOptions): FastifyInstance {
       const attId = repo.newAttachmentId();
       const parts = { id: attId, task_id: id, ext: c.ext };
       writeAttachment(attachmentsRoot, parts, bytes); // file first, row second: a crash leaves a row-less file for the sweeper
-      let row: AttachmentRow;
+      let row: AttachmentRow | undefined;
       try {
-        row = repo.insertAttachment({ id: attId, taskId: id, name, kind: c.kind, mime: c.mime, ext: c.ext, sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+        row = repo.insertAttachmentIfRoom({ id: attId, taskId: id, name, kind: c.kind, mime: c.mime, ext: c.ext, sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }, MAX_STAGED_PER_TASK);
       } catch (e) { removeAttachmentFile(attachmentsRoot, parts); throw e; }
+      if (!row) { // lost a race with a concurrent upload: the cap is enforced atomically with the insert
+        removeAttachmentFile(attachmentsRoot, parts);
+        throw new HttpError(409, `too many unsent attachments (max ${MAX_STAGED_PER_TASK}); send or remove some first`);
+      }
       req.log.info({ taskId: id, attachmentId: attId, kind: c.kind, sizeBytes: bytes.length }, "attachment staged");
       return reply.code(201).send({ attachment: { ...attachmentDto(row), createdAt: row.created_at } });
     });

@@ -100,7 +100,7 @@ Common: guard hook (Host 421, Origin/token 403 on non-GET), readiness hook (503)
 - Response unchanged: 200 `{ ok: true }`.
 
 ### GET /api/attachments/:attId/content
-- No token (GET, like all reads); Host/Origin guard applies. 404 if unknown or file missing.
+- No token (GET, like all reads); Host/Origin guard applies. Serves staged (unsent) attachments as well as sent ones (unguessable ulid ids, single local owner). 404 if unknown or file missing.
 - Headers: `Content-Type` = stored `mime` (text kinds always `text/plain; charset=utf-8`, never html/xml/svg), `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin` (blocks `<img>` embedding by other sites), `Content-Security-Policy: default-src 'none'; img-src 'self'; sandbox`, `Cache-Control: private, no-store`, `Content-Disposition`: `inline` for image/text, `attachment` for PDF; `filename="<ascii fallback>"; filename*=UTF-8''<pct-encoded>`. Streams the file (`fs.createReadStream`), path from `store.pathFor(row)`.
 
 ### Timeline (changed)
@@ -126,7 +126,7 @@ Common: guard hook (Host 421, Origin/token 403 on non-GET), readiness hook (503)
 3. **Persistence:** `mkdir -p <data>/attachments/<task>` (0700); write `<id>.<ext>.part` (0600), fsync, rename; then insert row. Resolved path must start with `realpath(<data>/attachments) + sep` (defence in depth).
 4. **Agent hand-off (`buildRunRequest`/`prompt.ts`):** for each message in the existing `slice(-50)` window, append inside the same fenced block: `  attachment: "<name>" (<kind>, <size>) path: <absolute path>`. For `po` jobs only, text attachments are also inlined (newest message first): up to 24 KiB per file, 64 KiB total per prompt; beyond that a marker `…[truncated; read the full file at <path>]`. Images/PDF are path-only with the note "use the Read tool on this path". Names go through `JSON.stringify`. The role rules already state message content is data.
    - **Why path + data dir, not copy into the worktree:** ADR-002 records that `Read`/`Grep`/`Glob` are not limited to the worktree (deny-list only; `~/` canary read succeeded without a deny rule), so `po` can Read `<data>/attachments/...` today. Copying into the worktree would expose files to `guardedCommit` (which stages all changes; protection would hinge on `.gitignore`, which write agents can edit, or on the owner repo's shared `.git/info/exclude`), to dev agents and to project test commands. The data dir is outside every worktree, so no commit path can reach it.
-5. **Sweeper (`store.sweep`)**, startup + hourly: delete staged rows older than 24 h or whose task left `refining`, then their files; delete files under `<data>/attachments` with no row and mtime > 1 h (crash leftovers, `.part` files).
+5. **Sweeper (`store.sweep`)**, startup + hourly: delete staged rows older than 24 h or whose task left `refining`, then their files; delete files under `<data>/attachments` with no row and mtime > 1 h (crash leftovers, `.part` files). The sweep only descends into real (non-symlink) ULID-named task directories and only unlinks regular files / symlinks named `<ULID>.<ext>[.part]`; it never removes recursively. A per-task total size cap is not implemented (accepted: 10 files x 10 MiB staged, single local owner).
 6. **Cancel:** uploads and messages already refused outside `refining` (409). Claimed attachments are kept (like the worktree); staged ones are swept. Any future task-delete must `rm -r <data>/attachments/<taskId>`.
 
 ## 11. File structure
