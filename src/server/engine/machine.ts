@@ -477,7 +477,13 @@ function onJobFinished(state: TaskState, ev: Extract<EngineEvent, { type: "job_f
   const known = produced ?? state.subtasks.map((s) => s.spec);
   const base = merge(none(), { ...reset, ...(produced ? { newSubtasks: produced } : {}) });
 
-  if (def.gate === "owner_lock") return base; // refining: wait for owner_locked
+  if (def.gate === "owner_lock") {
+    // Refining: po's summary is its chat reply (answer + open questions); then wait for owner_locked.
+    if (job.role === "po" && job.mode === "refine" && result.summary.trim() !== "") {
+      return merge(base, { messages: [{ kind: "reply", from: "po", to: "owner", body: result.summary }] });
+    }
+    return base;
+  }
 
   const ni = nextStepIndex(steps, idx + 1, known);
   if (ni >= 0) return merge(base, { jobs: [stepJob(steps[ni]!)] });

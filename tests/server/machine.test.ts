@@ -49,8 +49,16 @@ describe("refining", () => {
       ...empty, jobs: [{ role: "po", mode: "refine", input: { ownerMessage: "make it blue" } }], ensureWorktree: true,
     });
   });
-  it("po done → waits on owner lock gate", () => {
-    expect(transition(st(), finished({ role: "po", mode: "refine", input: {} }, res()), p)).toEqual(empty);
+  it("po done → posts its summary as a po→owner reply and waits on the owner lock gate", () => {
+    const t = transition(st(), finished({ role: "po", mode: "refine", input: {} }, res({ summary: "Got it. 1. Which users?" })), p);
+    expect(t).toEqual({ ...empty, messages: [{ kind: "reply", from: "po", to: "owner", body: "Got it. 1. Which users?" }] });
+    expect(t.stage).toBeUndefined();
+    expect(t.jobs).toEqual([]);
+  });
+  it("po done with an empty/whitespace summary → no message", () => {
+    for (const summary of ["", "  \n "]) {
+      expect(transition(st(), finished({ role: "po", mode: "refine", input: {} }, res({ summary })), p)).toEqual(empty);
+    }
   });
   it("owner_locked → stage planning, writeSpec, ensureWorktree, job architect/work", () => {
     expect(transition(st(), { type: "owner_locked" }, p)).toEqual({

@@ -871,6 +871,17 @@ describe("Engine", () => {
     expect(runner.maxActive).toBe(1);
   });
 
+  it("po refine done posts its summary to the chat and still stores the spec", async () => {
+    const { repo, engine } = setup(() => ok({ status: "done", summary: "Answer.\n1. Which users?", data: { specMarkdown: "# Spec\n\nLogin.", readyToLock: false } }));
+    const { project } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "Add login", idea: "users log in" });
+    await engine.runUntilIdle();
+    const replies = repo.listMessages(task.id).filter((m) => m.from_role === "po");
+    expect(replies).toHaveLength(1);
+    expect(replies[0]!).toMatchObject({ kind: "reply", to_role: "owner", body: "Answer.\n1. Which users?" });
+    expect(repo.getTask(task.id)!.spec_md).toContain("# Spec");
+  });
+
   it("guardrails pause jobs before the cap (per-task cap 20 after migration 002)", async () => {
     const { repo, engine, runner, clock } = setup(() => done({ specMarkdown: "x", readyToLock: false }));
     const { project } = mkProject(repo);

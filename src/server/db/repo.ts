@@ -152,7 +152,7 @@ export class Repo {
     return this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as MessageRow;
   }
   listMessages(taskId: string): MessageRow[] {
-    return this.db.prepare("SELECT * FROM messages WHERE task_id = ? ORDER BY id").all(taskId) as MessageRow[];
+    return this.db.prepare("SELECT * FROM messages WHERE task_id = ? ORDER BY created_at, id").all(taskId) as MessageRow[];
   }
 
   // decisions

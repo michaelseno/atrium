@@ -106,7 +106,7 @@ describe("db", () => {
       const before = new Repo(db1).db.prepare("SELECT key, value_json FROM settings ORDER BY key").all();
       db1.close();
       const db2 = openDb(file);
-      expect(db2.prepare("SELECT version FROM schema_version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
+      expect(db2.prepare("SELECT version FROM schema_version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
       expect(db2.pragma("journal_mode", { simple: true })).toBe("wal");
       expect(db2.prepare("SELECT key, value_json FROM settings ORDER BY key").all()).toEqual(before);
       db2.close();
@@ -129,5 +129,44 @@ describe("db", () => {
     }
     expect(repo.listSubtasks(t.id).map((s) => s.key)).toEqual(keys);
     expect(repo.listJobs({ taskId: t.id }).map((j) => j.id)).toEqual(jobIds);
+  });
+
+  it("migration 004 backfills po refine replies from job_finished events, once", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-db-"));
+    try {
+      const mig = path.join(__dirname, "../../src/server/db/migrations");
+      const file = path.join(dir, "bf.db");
+      const raw = new Database(file);
+      for (const f of ["001_init.sql", "002_engine.sql", "003_pr_text.sql"]) raw.exec(fs.readFileSync(path.join(mig, f), "utf8"));
+      raw.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT OR IGNORE INTO schema_version VALUES (1,'x'),(2,'x'),(3,'x')");
+      raw.prepare("INSERT INTO projects(id,name,path,settings_json,created_at) VALUES ('p','p','/tmp/bf','{}','2026-01-01T00:00:00.000Z')").run();
+      raw.prepare("INSERT INTO tasks(id,project_id,title,idea,pipeline_id,pipeline_version,created_at,updated_at) VALUES ('t','p','t','i','sdlc',1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')").run();
+      const ev = raw.prepare("INSERT INTO events(task_id,type,payload_json,created_at) VALUES (?,?,?,?)");
+      const fin = (o: object) => JSON.stringify({ jobId: "j", ...o });
+      ev.run("t", "job_finished", fin({ role: "po", mode: "refine", status: "done", summary: "Q1?" }), "2026-01-01T00:00:01.000Z");
+      ev.run("t", "job_finished", fin({ role: "po", mode: "refine", status: "done", summary: "  " }), "2026-01-01T00:00:02.000Z");
+      ev.run("t", "job_finished", fin({ role: "po", mode: "refine", status: "blocked", summary: "no" }), "2026-01-01T00:00:03.000Z");
+      ev.run("t", "job_finished", fin({ role: "architect", mode: "work", status: "done", summary: "no" }), "2026-01-01T00:00:04.000Z");
+      ev.run("t", "job_finished", fin({ role: "po", mode: "answer", status: "done", summary: "no" }), "2026-01-01T00:00:05.000Z");
+      ev.run("t", "job_finished", fin({ role: "po", mode: "refine", status: "done", summary: "Q2?" }), "2026-01-01T00:00:06.000Z");
+      raw.prepare("INSERT INTO messages(id,task_id,kind,from_role,to_role,body,created_at) VALUES ('m1','t','owner_message','owner','po','idea','2026-01-01T00:00:00.500Z')").run();
+      raw.close();
+
+      let repo = new Repo(openDb(file));
+      const msgs = repo.listMessages("t");
+      expect(msgs.map((m) => [m.kind, m.from_role, m.to_role, m.body, m.created_at])).toEqual([
+        ["owner_message", "owner", "po", "idea", "2026-01-01T00:00:00.500Z"],
+        ["reply", "po", "owner", "Q1?", "2026-01-01T00:00:01.000Z"],
+        ["reply", "po", "owner", "Q2?", "2026-01-01T00:00:06.000Z"],
+      ]);
+      repo.db.close();
+      // Re-opening (and re-running the SQL by hand) must not duplicate.
+      repo = new Repo(openDb(file));
+      repo.db.exec(fs.readFileSync(path.join(mig, "004_po_refine_replies.sql"), "utf8"));
+      expect(repo.listMessages("t")).toHaveLength(3);
+      repo.db.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
