@@ -188,6 +188,12 @@ export interface ProjectMemory {
   etag: string;
   sizeBytes: number;
   updatedAt: string | null;
+  /**
+   * The file was changed outside Atrium (Obsidian, a script, code run by a project command). Until the
+   * owner acknowledges it (acknowledgeProjectMemory with this `etag`), agents keep seeing the last known
+   * content. Show a banner; `content` is the current file.
+   */
+  externallyModified: boolean;
   /** `### ` entries under `## Log`. */
   entryCount: number;
   /** Entries recorded but not yet written to the file ("1 entry waiting to be written"). */
@@ -222,6 +228,12 @@ export const getProjectMemory = (projectId: string) => requestWithBody<ProjectMe
  */
 export const saveProjectMemory = (projectId: string, content: string, baseEtag: string) =>
   requestWithBody<SavedMemory>("PUT", `/api/projects/${enc(projectId)}/memory`, { content, baseEtag });
+/**
+ * Accept an external change: the file as of `etag` (what the owner reviewed) becomes the known content and
+ * enters prompts again. 409 when the file changed since (`memoryConflictOf(err)` gives the newer content).
+ */
+export const acknowledgeProjectMemory = (projectId: string, etag: string) =>
+  requestWithBody<{ etag: string }>("POST", `/api/projects/${enc(projectId)}/memory/ack`, { etag });
 /** Deterministic seed (no agent run). 409 when memory already exists. */
 export const initProjectMemory = (projectId: string) => requestWithBody<{ etag: string }>("POST", `/api/projects/${enc(projectId)}/memory/init`);
 /** Cached GitHub context (never triggers a fetch). */

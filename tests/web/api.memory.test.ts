@@ -14,7 +14,7 @@ const call = (f: ReturnType<typeof vi.fn>, i = 0) => f.mock.calls[i] as unknown 
 
 describe("project memory + GitHub api client", () => {
   it("getProjectMemory / getGitHubContext are plain GETs (no token, no body), ids encoded", async () => {
-    const mem = { exists: false, content: "", etag: "empty", sizeBytes: 0, updatedAt: null, entryCount: 0, pendingEntries: 0, path: "/d/projects/P/memory.md" };
+    const mem = { exists: false, content: "", etag: "empty", sizeBytes: 0, updatedAt: null, externallyModified: false, entryCount: 0, pendingEntries: 0, path: "/d/projects/P/memory.md" };
     const f = vi.fn(async (url: string) => json(200, url.endsWith("/memory") ? mem : { status: "none", fetchedAt: null, reason: "no GitHub remote", openIssueCount: 0, openPrCount: 0, countsCapped: false, issues: [], prs: [] }));
     vi.stubGlobal("fetch", f);
     expect(await api.getProjectMemory("P 1")).toEqual(mem);
@@ -58,4 +58,17 @@ describe("project memory + GitHub api client", () => {
     expect(api.MAX_MEMORY_BYTES).toBe(262144);
     expect(api.EMPTY_MEMORY_ETAG).toBe("empty");
   });
+
+  it("acknowledgeProjectMemory POSTs {etag} with the token; 409 exposes the newer content", async () => {
+    const f = vi.fn(async () => json(200, { etag: "e5" }));
+    vi.stubGlobal("fetch", f);
+    expect(await api.acknowledgeProjectMemory("P 1", "e5")).toEqual({ etag: "e5" });
+    expect(call(f, 0)[0]).toBe("/api/projects/P%201/memory/ack");
+    expect(call(f, 0)[1]).toMatchObject({ method: "POST", headers: { "X-Atrium-Token": "tok-456", "Content-Type": "application/json" } });
+    expect(JSON.parse(call(f, 0)[1].body as string)).toEqual({ etag: "e5" });
+    vi.stubGlobal("fetch", vi.fn(async () => json(409, { error: "memory changed", current: { content: "newer", etag: "e6" } })));
+    const e = await api.acknowledgeProjectMemory("P1", "e5").catch((x: unknown) => x);
+    expect(api.memoryConflictOf(e)).toEqual({ content: "newer", etag: "e6" });
+  });
 });
+

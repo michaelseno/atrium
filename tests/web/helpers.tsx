@@ -90,7 +90,7 @@ export function defaults(): void {
 
 export const memory = (o: Partial<api.ProjectMemory> = {}): api.ProjectMemory => ({
   exists: true, content: "# Project memory\n\n- first **fact**", etag: "e1", sizeBytes: 40, updatedAt: "2026-11-28T10:00:00Z",
-  entryCount: 2, pendingEntries: 0, path: "/data/projects/p1/memory.md", ...o,
+  externallyModified: false, entryCount: 2, pendingEntries: 0, path: "/data/projects/p1/memory.md", ...o,
 });
 export const ghCtx = (o: Partial<api.GitHubContext> = {}): api.GitHubContext => ({
   status: "ok", fetchedAt: new Date().toISOString(), reason: null, openIssueCount: 3, openPrCount: 1, countsCapped: false,
