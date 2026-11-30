@@ -10,6 +10,13 @@ interface Listener { onEvent(e: StreamEvent): void; onReconnect(): void }
 const listeners = new Set<Listener>();
 let source: EventSource | null = null;
 let dropped = false;
+const statusListeners = new Set<(dropped: boolean) => void>();
+
+function setDropped(v: boolean) {
+  if (dropped === v) return;
+  dropped = v;
+  statusListeners.forEach((l) => l(v));
+}
 
 function connect() {
   if (typeof EventSource === "undefined") return;
@@ -17,11 +24,11 @@ function connect() {
   source = es;
   es.onopen = () => {
     if (!dropped) return;
-    dropped = false;
+    setDropped(false);
     listeners.forEach((l) => l.onReconnect());
   };
   es.onerror = () => {
-    dropped = true; // the browser retries on its own (server sends `retry: 3000`)
+    setDropped(true); // the browser retries on its own (server sends `retry: 3000`)
   };
   es.onmessage = (m: MessageEvent) => {
     let e: StreamEvent;
@@ -42,9 +49,20 @@ export function subscribe(l: Listener): () => void {
     if (listeners.size === 0 && source) {
       source.close();
       source = null;
-      dropped = false;
+      setDropped(false);
     }
   };
+}
+
+/** True while the shared stream has dropped and the browser is reconnecting. */
+export function useStreamStatus(): boolean {
+  const [v, setV] = useState(dropped);
+  useEffect(() => {
+    setV(dropped);
+    statusListeners.add(setV);
+    return () => { statusListeners.delete(setV); };
+  }, []);
+  return v;
 }
 
 /** Low-level hook: run callbacks on stream events / reconnects while mounted. */
@@ -68,7 +86,9 @@ export interface Live<T> {
  * Fetch on mount / when `deps` change, then refetch when the stream reports an event (only for `filter.taskId`
  * when given) and on reconnect. Stale responses are dropped.
  */
-export function useLive<T>(fetcher: () => Promise<T>, deps: unknown[], filter?: { taskId?: string }): Live<T> {
+export function useLive<T>(
+  fetcher: () => Promise<T>, deps: unknown[], filter?: { taskId?: string; debounceMs?: number },
+): Live<T> {
   const [state, setState] = useState<{ data?: T; error?: Error }>({});
   const seq = useRef(0);
   const fetchRef = useRef(fetcher);
@@ -97,16 +117,25 @@ export function useLive<T>(fetcher: () => Promise<T>, deps: unknown[], filter?: 
     return () => {
       seq.current++;
       clearTimeout(retry.current);
+      clearTimeout(debounce.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 
+  // Optional trailing debounce for stream-triggered refetches (shell-level hooks: avoids request storms).
+  const debounce = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const debounceMs = filter?.debounceMs ?? 0;
+  const soon = (): void => {
+    if (debounceMs <= 0) { reload(); return; }
+    clearTimeout(debounce.current);
+    debounce.current = setTimeout(reload, debounceMs);
+  };
   const taskId = filter?.taskId;
   useStream(
     (e) => {
-      if (taskId === undefined || e.taskId === taskId) reload();
+      if (taskId === undefined || e.taskId === taskId) soon();
     },
-    reload,
+    soon,
   );
 
   return { data: state.data, error: state.error, loading: state.data === undefined && state.error === undefined, reload };

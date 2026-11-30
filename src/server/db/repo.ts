@@ -1,7 +1,7 @@
 import { monotonicFactory } from "ulid";
 import type { Db } from "./connection";
 import type {
-  DecisionCard, DecisionRow, EventRow, JobMode, JobRow, JobSpec, JobStatus, MessageRow, PendingEffectRow, ProjectRow, ProjectSettings,
+  AttachmentRow, DecisionCard, GithubContextRow, MemoryEntryRow, MemoryTrigger, DecisionRow, EventRow, JobMode, JobRow, JobSpec, JobStatus, MessageRow, PendingEffectRow, ProjectRow, ProjectSettings,
   Role, RunnerStateRow, RunRow, SnapshotRow, SubtaskRow, SubtaskSpec, SubtaskStage, TaskRow, TaskStage,
 } from "../domain/types";
 
@@ -129,10 +129,14 @@ export class Repo {
   listRunsSince(startedAt: string): RunRow[] {
     return this.db.prepare("SELECT * FROM runs WHERE started_at >= ? ORDER BY started_at").all(startedAt) as RunRow[];
   }
-  /** Runs started at or after `startedAt` with their task (for usage guardrails), oldest first. */
-  listRunStartsSince(startedAt: string): { started_at: string; task_id: string | null }[] {
-    return this.db.prepare("SELECT r.started_at, j.task_id FROM runs r JOIN jobs j ON j.id = r.job_id WHERE r.started_at >= ? ORDER BY r.started_at")
-      .all(startedAt) as { started_at: string; task_id: string | null }[];
+  /** Runs started at or after `startedAt` with their task and job mode (for usage guardrails), oldest first. */
+  listRunStartsSince(startedAt: string): { started_at: string; task_id: string | null; mode: JobMode }[] {
+    return this.db.prepare("SELECT r.started_at, j.task_id, j.mode FROM runs r JOIN jobs j ON j.id = r.job_id WHERE r.started_at >= ? ORDER BY r.started_at")
+      .all(startedAt) as { started_at: string; task_id: string | null; mode: JobMode }[];
+  }
+  /** Number of agent runs ever started for a task's jobs. */
+  countTaskRuns(taskId: string): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM runs r JOIN jobs j ON j.id = r.job_id WHERE j.task_id = ?").get(taskId) as { n: number }).n;
   }
   listRuns(jobId: string): RunRow[] {
     return this.db.prepare("SELECT * FROM runs WHERE job_id = ? ORDER BY id").all(jobId) as RunRow[];
@@ -152,7 +156,44 @@ export class Repo {
     return this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as MessageRow;
   }
   listMessages(taskId: string): MessageRow[] {
-    return this.db.prepare("SELECT * FROM messages WHERE task_id = ? ORDER BY id").all(taskId) as MessageRow[];
+    return this.db.prepare("SELECT * FROM messages WHERE task_id = ? ORDER BY created_at, id").all(taskId) as MessageRow[];
+  }
+
+  // attachments (chat uploads; message_id NULL = staged)
+  newAttachmentId(): string { return ulid(); }
+  insertAttachment(i: { id: string; taskId: string; name: string; kind: AttachmentRow["kind"]; mime: string; ext: string; sizeBytes: number; sha256: string }): AttachmentRow {
+    this.db.prepare("INSERT INTO attachments(id,task_id,name,kind,mime,ext,size_bytes,sha256,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(i.id, i.taskId, i.name, i.kind, i.mime, i.ext, i.sizeBytes, i.sha256, now());
+    return this.getAttachment(i.id)!;
+  }
+  /** Insert unless the task already has `maxStaged` unsent attachments (check + insert in one transaction). Returns undefined when full. */
+  insertAttachmentIfRoom(i: Parameters<Repo["insertAttachment"]>[0], maxStaged: number): AttachmentRow | undefined {
+    return this.db.transaction(() => this.countStagedAttachments(i.taskId) >= maxStaged ? undefined : this.insertAttachment(i))();
+  }
+  getAttachment(id: string): AttachmentRow | undefined {
+    return this.db.prepare("SELECT * FROM attachments WHERE id = ?").get(id) as AttachmentRow | undefined;
+  }
+  /** Claimed (sent) attachments of a task, oldest first; staged ones are excluded. */
+  listAttachments(taskId: string): AttachmentRow[] {
+    return this.db.prepare("SELECT * FROM attachments WHERE task_id = ? AND message_id IS NOT NULL ORDER BY id").all(taskId) as AttachmentRow[];
+  }
+  countStagedAttachments(taskId: string): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE task_id = ? AND message_id IS NULL").get(taskId) as { n: number }).n;
+  }
+  /** Attach staged rows of `taskId` to `messageId`; returns how many were claimed (caller compares with ids.length). */
+  claimAttachments(taskId: string, messageId: string, ids: string[], claimedAt: string = now()): number {
+    if (ids.length === 0) return 0;
+    const q = ids.map(() => "?").join(",");
+    return this.db.prepare(`UPDATE attachments SET message_id = ?, claimed_at = ? WHERE task_id = ? AND message_id IS NULL AND id IN (${q})`)
+      .run(messageId, claimedAt, taskId, ...ids).changes;
+  }
+  deleteAttachment(id: string): void {
+    this.db.prepare("DELETE FROM attachments WHERE id = ?").run(id);
+  }
+  /** Staged rows created before `before`, or whose task is no longer refining. */
+  listStaleStaged(before: string): AttachmentRow[] {
+    return this.db.prepare(`SELECT a.* FROM attachments a JOIN tasks t ON t.id = a.task_id
+      WHERE a.message_id IS NULL AND (a.created_at < ? OR t.stage <> 'refining') ORDER BY a.id`).all(before) as AttachmentRow[];
   }
 
   // decisions
@@ -207,6 +248,46 @@ export class Repo {
   }
   finishEffect(id: string, status: "done" | "failed" | "cancelled", error?: string): void {
     this.db.prepare("UPDATE pending_effects SET status = ?, error = ?, finished_at = ? WHERE id = ?").run(status, error ?? null, now(), id);
+  }
+
+  // memory_entries (outbox projected into <data>/projects/<id>/memory.md by MemoryStore)
+  newMemoryEntryId(): string { return ulid(); }
+  /** Insert a pending entry. A second entry for the same job is ignored (crash replay); returns whether it was inserted. */
+  insertMemoryEntry(i: { id: string; projectId: string; taskId: string | null; jobId: string | null; trigger: MemoryTrigger; source: "agent" | "engine"; bodyMd: string; createdAt?: string }): boolean {
+    return this.db.prepare(`INSERT INTO memory_entries(id,project_id,task_id,job_id,trigger,source,body_md,created_at) VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT DO NOTHING`).run(i.id, i.projectId, i.taskId, i.jobId, i.trigger, i.source, i.bodyMd, i.createdAt ?? now()).changes > 0;
+  }
+  getMemoryEntry(id: string): MemoryEntryRow | undefined {
+    return this.db.prepare("SELECT * FROM memory_entries WHERE id = ?").get(id) as MemoryEntryRow | undefined;
+  }
+  listMemoryEntries(projectId: string): MemoryEntryRow[] {
+    return this.db.prepare("SELECT * FROM memory_entries WHERE project_id = ? ORDER BY id").all(projectId) as MemoryEntryRow[];
+  }
+  /** Pending entries (oldest first), of one project or of all. */
+  listPendingMemoryEntries(projectId?: string): MemoryEntryRow[] {
+    return this.db.prepare("SELECT * FROM memory_entries WHERE status = 'pending' AND (@p IS NULL OR project_id = @p) ORDER BY id")
+      .all({ p: projectId ?? null }) as MemoryEntryRow[];
+  }
+  markMemoryEntryApplied(id: string, at: string = now()): void {
+    this.db.prepare("UPDATE memory_entries SET status = 'applied', applied_at = ? WHERE id = ? AND status = 'pending'").run(at, id);
+  }
+
+  // github_context (cache of the last fetch per project)
+  getGithubContext(projectId: string): GithubContextRow | undefined {
+    return this.db.prepare("SELECT * FROM github_context WHERE project_id = ?").get(projectId) as GithubContextRow | undefined;
+  }
+  /** Record an attempt: on success replace the data; on error keep the last good data. */
+  upsertGithubContext(i: { projectId: string; attemptedAt: string } & ({ ok: true; issues: unknown[]; prs: unknown[] } | { ok: false; error: string })): void {
+    if (i.ok) {
+      this.db.prepare(`INSERT INTO github_context(project_id,status,attempted_at,last_ok_at,error,issues_json,prs_json) VALUES (?,'ok',?,?,NULL,?,?)
+        ON CONFLICT(project_id) DO UPDATE SET status='ok', attempted_at=excluded.attempted_at, last_ok_at=excluded.last_ok_at, error=NULL,
+          issues_json=excluded.issues_json, prs_json=excluded.prs_json`)
+        .run(i.projectId, i.attemptedAt, i.attemptedAt, json(i.issues), json(i.prs));
+    } else {
+      this.db.prepare(`INSERT INTO github_context(project_id,status,attempted_at,error) VALUES (?,'error',?,?)
+        ON CONFLICT(project_id) DO UPDATE SET status='error', attempted_at=excluded.attempted_at, error=excluded.error`)
+        .run(i.projectId, i.attemptedAt, i.error);
+    }
   }
 
   // runner_state

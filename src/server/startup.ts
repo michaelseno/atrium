@@ -16,6 +16,10 @@ import { Engine } from "./engine/scheduler";
 import { ClaudeCliRunner } from "./runners/claudeCli";
 import type { Runner } from "./runners/types";
 import { resolvePaths } from "./config";
+import { sweep } from "./attachments/store";
+import { MemoryStore } from "./context/memory";
+import { assertRuleSafeDataDir } from "./agents/loader";
+import { GitHubContext } from "./context/github";
 import { buildServer, listenConfig } from "./api/routes";
 import { devModeWarnings, resolveControlToken, resolveDevOrigins } from "./api/guard";
 
@@ -107,15 +111,18 @@ export async function startAtrium(env: Record<string, string | undefined>, o: { 
 
   // 2. lock
   const paths = resolvePaths(env.ATRIUM_DATA_DIR ?? "./data");
+  assertRuleSafeDataDir(paths.dataDir); // before the lock: nothing touched yet
   const release = acquireLock(paths.dataDir);
   let db: ReturnType<typeof openDb> | undefined;
   let app: FastifyInstance | undefined;
   let engine: Engine | undefined;
   let engineStarted = false;
   let closed = false;
+  let sweepTimer: NodeJS.Timeout | undefined;
   const close = async () => {
     if (closed) return;
     closed = true;
+    if (sweepTimer) clearInterval(sweepTimer);
     try {
       if (app) await app.close();
       if (engine && engineStarted) await engine.stop();
@@ -130,10 +137,13 @@ export async function startAtrium(env: Record<string, string | undefined>, o: { 
     const repo = new Repo(db);
     const bus = new EventBus(db);
     const runner = o.runner ?? new ClaudeCliRunner({ isolation, configDir: paths.claudeConfigDir, promptDir: paths.promptDir });
-    engine = new Engine({ repo, bus, runner, dataDir: paths.dataDir });
+    // One MemoryStore / GitHubContext shared by the engine and the routes (one file mutex, one gh cache).
+    const memory = new MemoryStore({ repo, bus, projectsDir: paths.projects });
+    const github = new GitHubContext({ repo, bus });
+    engine = new Engine({ repo, bus, runner, dataDir: paths.dataDir, memory, github });
     let ready = false;
     app = buildServer({
-      repo, bus, engine, port: listen.port, token, devOrigins, isReady: () => ready,
+      repo, bus, engine, memory, github, dataDir: paths.dataDir, port: listen.port, token, devOrigins, isReady: () => ready,
       logger: { level: env.ATRIUM_LOG_LEVEL ?? "info" },
     });
 
@@ -145,6 +155,16 @@ export async function startAtrium(env: Record<string, string | undefined>, o: { 
     await engine.recover();
     engine.start();
     ready = true;
+    // Unclaimed uploads / crash leftovers: sweep now and hourly (never fatal, never keeps the process alive).
+    const runSweep = () => {
+      try {
+        const r = sweep(repo, paths.attachments);
+        if (r.staleRows || r.orphanFiles) app?.log.info(r, "attachment sweep");
+      } catch (e) { app?.log.warn({ err: e }, "attachment sweep failed"); }
+    };
+    runSweep();
+    sweepTimer = setInterval(runSweep, 3600_000);
+    sweepTimer.unref();
     const url = `http://${listen.host}:${listen.port}`;
     app.log.info(`Atrium listening on ${url}`); // never log the control token
     return { app, engine, url, close };

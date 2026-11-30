@@ -55,6 +55,9 @@ export interface Paths {
   dataDir: string;
   dbFile: string;
   worktrees: string;
+  attachments: string;
+  /** Per-project state outside every repo: `<projects>/<projectId>/memory.md` (+ history/). */
+  projects: string;
   promptDir: string;
   claudeConfigDir: string;
   agentsDir: string;
@@ -66,6 +69,8 @@ export function resolvePaths(dataDir: string = process.env.ATRIUM_DATA_DIR ?? ".
     dataDir: d,
     dbFile: path.join(d, "atrium.db"),
     worktrees: path.join(d, "worktrees"),
+    attachments: path.join(d, "attachments"),
+    projects: path.join(d, "projects"),
     promptDir: path.join(d, "prompts"),
     claudeConfigDir: path.join(d, "claude-config"),
     agentsDir: path.join(REPO_ROOT, "agents"),

@@ -8,7 +8,9 @@ import { ROLES, type Role } from "../domain/types";
 export const PIPELINES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../pipelines");
 
 const TASK_STAGES = ["refining", "planning", "building", "final_review", "awaiting_approval", "releasing", "pr_opened"] as const;
-const JOB_MODES = ["refine", "work", "answer", "final", "replan", "summarize_blocker", "release_summary"] as const;
+const JOB_MODES = ["refine", "work", "answer", "final", "replan", "summarize_blocker", "release_summary", "memory_update"] as const;
+/** Task milestones that append a project memory entry (design 2026-11-29 §10.1). */
+export const MEMORY_TRIGGERS = ["locked", "approved", "pr_opened", "cancelled"] as const;
 
 /** A concrete role. */
 const roleSchema = z.string().refine((r) => (ROLES as readonly string[]).includes(r), {
@@ -56,6 +58,11 @@ export const pipelineSchema = z.object({
     role: roleSchema,
     maxAgentQuestionsPerStep: z.number().int().nonnegative(),
   }).strict(),
+  /** Optional: which role writes project memory entries, and at which milestones. */
+  memory: z.object({
+    role: roleSchema,
+    on: z.array(z.enum(MEMORY_TRIGGERS)).refine((a) => new Set(a).size === a.length, { message: "duplicate trigger" }),
+  }).strict().optional(),
 }).strict().superRefine((p, ctx) => {
   const seen = new Set<string>();
   p.task.forEach((s, i) => {

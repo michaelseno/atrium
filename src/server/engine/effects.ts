@@ -21,6 +21,7 @@ import type { GhExec } from "../context/snapshot";
 import type { EngineEvent, JobRef, TaskState, Transition } from "./machine";
 import { newSubtaskKeyOf } from "./subtasks";
 import { sanitizePrText } from "../release/release";
+import { enqueueMemoryJob, insertEngineEntry, memoryRoleFor } from "./memoryJobs";
 
 export type VerifyFn = (wt: string, s: ProjectSettings) => Promise<{ passed: boolean; output: string }>;
 export type CommitFn = (wt: string, s: ProjectSettings, message: string) => Promise<{ committed: boolean; blocked: string[] }>;
@@ -208,6 +209,8 @@ export function applyEffects(t: Transition, ctx: EffectsCtx & ApplyInput): Pendi
     }
   }
 
+  memoryTriggers(ctx);
+
   const fx: SideEffects = {};
   if (t.ensureWorktree) fx.ensureWorktree = true;
   if (t.writeSpec) fx.writeSpec = true;
@@ -235,6 +238,28 @@ export function applyEffects(t: Transition, ctx: EffectsCtx & ApplyInput): Pendi
   if (Object.keys(fx).length === 0) return null;
   const jobId = "job" in event ? event.job.id : null;
   return repo.insertEffect({ taskId, jobId, payload: fx });
+}
+
+/**
+ * Project memory milestones (§10.1), in the same transaction as the milestone itself: lock and
+ * pr_opened enqueue a coordinator memory_update job; approval is a deterministic engine line.
+ * (Cancellation is handled by Engine.cancelTask, which bypasses the machine.)
+ */
+function memoryTriggers(ctx: EffectsCtx & ApplyInput): void {
+  const { repo, task, event } = ctx;
+  const p = ctx.pipelineFor(task);
+  if (event.type === "owner_locked") {
+    const role = memoryRoleFor(p, "locked");
+    if (role) enqueueMemoryJob(ctx, task, role, { trigger: "locked" });
+  } else if (event.type === "owner_approved") {
+    if (memoryRoleFor(p, "approved")) {
+      const sha = repo.getTask(task.id)?.verified_sha;
+      insertEngineEntry(ctx, task, "approved", [`Approved by owner (reviewed \`${sha ? sha.slice(0, 7) : "unknown"}\`); opening PR.`]);
+    }
+  } else if (event.type === "pr_opened") {
+    const role = memoryRoleFor(p, "pr_opened");
+    if (role) enqueueMemoryJob(ctx, task, role, { trigger: "pr_opened", prUrl: event.url });
+  }
 }
 
 function jobIdOf(e: EngineEvent): { jobId?: string } {

@@ -46,6 +46,17 @@ const decisionCard = z.object({
 
 const doc = z.string().min(1);
 
+/** Over-long values are truncated, not rejected (a memory entry is better short than missing). */
+const capped = (max: number) => z.string().transform((v) => (v.length > max ? `${v.slice(0, max - 1)}…` : v));
+const cappedList = (n: number, max: number) => z.array(z.string()).default([]).transform((a) => a.slice(0, n).map((v) => (v.length > max ? `${v.slice(0, max - 1)}…` : v)));
+/** coordinator / memory_update: the structured entry the engine renders into project memory. */
+export const memoryEntrySchema = z.object({
+  status: capped(200),
+  decisions: cappedList(5, 200),
+  openThreads: cappedList(5, 200),
+  resumeAt: capped(300),
+});
+
 /**
  * Role payload schema for a given mode, or null when the role/mode carries no required payload.
  * `mode` is optional for callers that do not know it; mode-specific requirements
@@ -64,6 +75,7 @@ function dataSchemaFor(role: Role, mode?: JobMode): z.ZodType | null {
     case 'qa':
       return mode === 'final' ? z.object({ reportMarkdown: doc }) : null;
     case 'coordinator':
+      if (mode === 'memory_update') return z.object({ memoryEntry: memoryEntrySchema });
       return z.union([z.object({ card: decisionCard }), z.object({ summaryMarkdown: z.string() })]);
     case 'release-manager':
       return z.object({ prTitle: z.string(), prBody: z.string() });

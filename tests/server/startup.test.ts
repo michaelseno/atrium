@@ -100,6 +100,12 @@ describe("lockfile races", () => {
 });
 
 describe("startAtrium", () => {
+  it("refuses a data dir with a space or comma before touching it (agent permission rules embed the path)", async () => {
+    const bad = path.join(os.tmpdir(), `atrium bad,${process.pid}`);
+    await expect(startAtrium({ ATRIUM_DATA_DIR: bad, ATRIUM_PORT: "0" }, { runner: idle, log: quiet })).rejects.toThrow(/must not contain spaces or commas/);
+    expect(fs.existsSync(bad)).toBe(false);
+  });
+
   it("a second start against a locked data dir changes no job/run rows", async () => {
     const s = liveState();
     fs.writeFileSync(path.join(s.dataDir, LOCK_FILE), `${process.ppid}\n`);

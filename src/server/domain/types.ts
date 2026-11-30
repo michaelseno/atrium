@@ -3,7 +3,7 @@ export type Role = 'coordinator'|'po'|'architect'|'uiux'|'dev-backend'|'dev-fron
 export type TaskStage = 'refining'|'planning'|'building'|'final_review'
   |'awaiting_approval'|'releasing'|'pr_opened'|'cancelled';
 export type SubtaskStage = 'pending'|'in_progress'|'done'|'escalated';
-export type JobMode = 'refine'|'work'|'answer'|'final'|'replan'|'summarize_blocker'|'release_summary';
+export type JobMode = 'refine'|'work'|'answer'|'final'|'replan'|'summarize_blocker'|'release_summary'|'memory_update';
 export type JobStatus = 'queued'|'running'|'waiting_runner'|'done'|'failed';
 export interface Finding { severity: 'blocker'|'major'|'minor'; message: string; file?: string }
 export interface AgentResult {
@@ -43,8 +43,13 @@ export interface JobRow { id: string; task_id: string | null; subtask_id: string
 export interface RunRow { id: string; job_id: string; runner: string; prompt_version: string | null; started_at: string; ended_at: string | null; exit_code: number | null; raw_output: string | null; result_json: string | null; usage_json: string | null; status: string;
   model_requested?: string | null; model_observed?: string | null; cli_version?: string | null; policy_version?: string | null }
 export interface MessageRow { id: string; task_id: string; subtask_id: string | null; kind: string; from_role: string | null; to_role: string | null; body: string; created_at: string }
+export type AttachmentKind = 'text' | 'image' | 'pdf';
+export interface AttachmentRow { id: string; task_id: string; message_id: string | null; name: string; kind: AttachmentKind; mime: string; ext: string; size_bytes: number; sha256: string; created_at: string; claimed_at: string | null }
 export interface DecisionRow { id: string; task_id: string; subtask_id: string | null; kind: string; card_json: string; status: string; answer_json: string | null; created_at: string; answered_at: string | null; resume_job_json?: string | null; reviewed_sha?: string | null }
 export interface EventRow { id: number; task_id: string | null; type: string; payload_json: string; created_at: string }
 export interface SnapshotRow { id: string; task_id: string; phase: string; json: string; created_at: string }
 export interface RunnerStateRow { runner: string; paused_until: string | null; backoff_level: number }
 export interface PendingEffectRow { id: string; task_id: string; job_id: string | null; payload_json: string; status: 'pending'|'done'|'failed'|'cancelled'; error: string | null; created_at: string; finished_at: string | null }
+export type MemoryTrigger = 'locked'|'approved'|'pr_opened'|'cancelled'|'init';
+export interface MemoryEntryRow { id: string; project_id: string; task_id: string | null; job_id: string | null; trigger: MemoryTrigger; source: 'agent'|'engine'; body_md: string; status: 'pending'|'applied'; created_at: string; applied_at: string | null }
+export interface GithubContextRow { project_id: string; status: 'ok'|'error'; attempted_at: string; last_ok_at: string | null; error: string | null; issues_json: string; prs_json: string }

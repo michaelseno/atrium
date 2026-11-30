@@ -15,8 +15,16 @@ import type { Repo } from "../db/repo";
 import type { EventBus } from "../events/bus";
 import type { DispatchResult, Engine } from "../engine/scheduler";
 import type { TaskStage } from "../domain/types";
-import { REPO_ROOT } from "../config";
+import { createHash } from "node:crypto";
+import { REPO_ROOT, resolvePaths } from "../config";
+import { classify, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_STAGED_PER_TASK, sanitizeName } from "../attachments/validate";
+import { removeAttachmentFile, resolveExisting, ULID_RE, writeAttachment } from "../attachments/store";
+import type { AttachmentRow } from "../domain/types";
 import { dto, safeParse } from "./dto";
+import { initEntryLines, MAX_MEMORY_BYTES, MemoryStore } from "../context/memory";
+import { GitHubContext } from "../context/github";
+import { toProject } from "../projects/registry";
+import { git } from "../git/git";
 import { injectTokenMeta, makeGuard } from "./guard";
 import { HEARTBEAT_MS, registerStream } from "./sse";
 
@@ -42,6 +50,8 @@ export interface ServerOptions {
   port: number;
   /** Per-launch control token required on mutating requests. */
   token: string;
+  /** Atrium data dir (attachments live in `<dataDir>/attachments`). Default: ATRIUM_DATA_DIR or ./data, like the engine. */
+  dataDir?: string;
   /** Built UI directory (default `<repo>/dist/web`). */
   webDir?: string;
   /** Extra allowed Origins (Vite dev server), already validated as loopback. */
@@ -50,6 +60,10 @@ export interface ServerOptions {
   /** False until engine.recover() + start() finished: engine-backed routes answer 503 meanwhile (default: ready). */
   isReady?: () => boolean;
   logger?: FastifyServerOptions["logger"];
+  /** Shared with the engine (same per-project mutex). Default: the engine's, else a new one. */
+  memory?: MemoryStore;
+  /** Shared with the engine (same cache, single-flight and refresh throttle). Default: the engine's, else a new one. */
+  github?: GitHubContext;
 }
 
 const TASK_STAGES = ["refining", "planning", "building", "final_review", "awaiting_approval", "releasing", "pr_opened", "cancelled"] as const satisfies readonly TaskStage[];
@@ -58,7 +72,19 @@ const MAX_TEXT = 20_000;
 const text = () => z.string().trim().min(1).max(MAX_TEXT);
 
 const CreateTaskBody = z.object({ projectId: z.string().min(1).max(100), title: z.string().trim().min(1).max(200), idea: text() });
-const MessageBody = z.object({ text: text() });
+const AttId = z.string().regex(ULID_RE);
+const MessageBody = z.object({
+  text: z.string().trim().max(MAX_TEXT),
+  attachmentIds: z.array(AttId).max(MAX_ATTACHMENTS_PER_MESSAGE).optional(),
+}).superRefine((b, ctx) => {
+  const ids = b.attachmentIds ?? [];
+  if (new Set(ids).size !== ids.length) ctx.addIssue({ code: "custom", path: ["attachmentIds"], message: "attachmentIds must be unique" });
+  if (b.text === "" && ids.length === 0) ctx.addIssue({ code: "custom", path: ["text"], message: "text is required unless files are attached" });
+});
+const UploadQuery = z.object({ name: z.string().min(1).max(2000) });
+const TaskAttParams = z.object({ id: z.string().min(1).max(100), attId: z.string() });
+const AttParams = z.object({ attId: z.string() });
+const attachmentDto = (a: AttachmentRow) => ({ id: a.id, name: a.name, kind: a.kind, mime: a.mime, sizeBytes: a.size_bytes });
 const SendBackBody = z.object({ notes: text() });
 const AnswerBody = z.object({ answer: text() });
 /** M2: the approval names the decision and commit the owner reviewed. */
@@ -66,6 +92,11 @@ const ApproveBody = z.object({ decisionId: z.string().min(1).max(100), reviewedS
 const TasksQuery = z.object({ stage: z.enum(TASK_STAGES).optional() });
 const DecisionsQuery = z.object({ status: z.enum(DECISION_STATUSES).optional() });
 const IdParams = z.object({ id: z.string().min(1).max(100) });
+/** PUT /api/projects/:id/memory (§8). Size and NUL are checked after the schema (413 / 400). */
+const MemoryPutBody = z.object({ content: z.string(), baseEtag: z.string().min(1).max(80) }).strict();
+/** POST /api/projects/:id/memory/ack (R5): the owner accepts the current file (the etag they reviewed). */
+const MemoryAckBody = z.object({ etag: z.string().min(1).max(80) }).strict();
+const BRANCH_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._\/-]*$/;
 
 class HttpError extends Error {
   constructor(readonly statusCode: number, message: string, readonly details?: unknown) { super(message); }
@@ -97,6 +128,11 @@ export function buildServer(o: ServerOptions): FastifyInstance {
   const { repo, bus, engine } = o;
   const app = Fastify({ logger: o.logger ?? false, bodyLimit: 1024 * 1024 });
   const webDir = path.resolve(o.webDir ?? path.join(REPO_ROOT, "dist", "web"));
+  const paths = resolvePaths(o.dataDir ?? process.env.ATRIUM_DATA_DIR ?? "./data");
+  const attachmentsRoot = paths.attachments;
+  const shared = engine as Partial<Pick<Engine, "memory" | "github">>;
+  const memory = o.memory ?? shared.memory ?? new MemoryStore({ repo, bus, projectsDir: paths.projects });
+  const github = o.github ?? shared.github ?? new GitHubContext({ repo, bus });
 
   const port = () => o.port !== 0 ? o.port : ((app.server.address() as AddressInfo | null)?.port ?? 0);
   app.addHook("onRequest", makeGuard({ port, token: o.token, devOrigins: (o.devOrigins ?? []).map((s) => s.toLowerCase()) }));
@@ -123,6 +159,9 @@ export function buildServer(o: ServerOptions): FastifyInstance {
       return reply.code(err.statusCode).send(err.details === undefined ? { error: err.message } : { error: err.message, issues: err.details });
     }
     const status = (err as { statusCode?: number }).statusCode;
+    if (status === 413 && req.routeOptions?.url === "/api/tasks/:id/attachments") {
+      return reply.code(413).send({ error: "file is larger than 10 MB" });
+    }
     if (status && status >= 400 && status < 500) return reply.code(status).send({ error: (err as Error).message });
     req.log.error({ err }, "unhandled error");
     return reply.code(500).send({ error: "internal error" });
@@ -134,6 +173,12 @@ export function buildServer(o: ServerOptions): FastifyInstance {
     return t;
   };
   const taskId = (params: unknown) => requireTask(parse(IdParams, params, "path").id).id;
+  const requireProject = (params: unknown) => {
+    const { id } = parse(IdParams, params, "path");
+    const p = repo.getProject(id);
+    if (!p) throw new HttpError(404, `project not found: ${id}`);
+    return p;
+  };
 
   // ------------------------------------------------------------ reads
 
@@ -161,9 +206,11 @@ export function buildServer(o: ServerOptions): FastifyInstance {
 
   app.get("/api/tasks/:id/timeline", async (req) => {
     const id = taskId(req.params);
+    const byMessage = new Map<string, ReturnType<typeof attachmentDto>[]>();
+    for (const a of repo.listAttachments(id)) byMessage.set(a.message_id!, [...(byMessage.get(a.message_id!) ?? []), attachmentDto(a)]);
     const items = [
       ...repo.listEvents(id).map((e) => ({ source: "event" as const, at: e.created_at, event: dto(e) })),
-      ...repo.listMessages(id).map((m) => ({ source: "message" as const, at: m.created_at, message: dto(m) })),
+      ...repo.listMessages(id).map((m) => ({ source: "message" as const, at: m.created_at, message: { ...dto(m), attachments: byMessage.get(m.id) ?? [] } })),
     ];
     // Stable sort: by time; on equal timestamps events precede messages, each in insertion order.
     items.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
@@ -193,7 +240,96 @@ export function buildServer(o: ServerOptions): FastifyInstance {
     return { runners: [{ runner: "claude-cli", pausedUntil: rs?.paused_until ?? null, backoffLevel: rs?.backoff_level ?? 0 }] };
   });
 
+  /** Download / display one sent or staged attachment (stored, verified type; never html/svg). */
+  app.get("/api/attachments/:attId/content", async (req, reply) => {
+    const { attId } = parse(AttParams, req.params, "path");
+    const row = ULID_RE.test(attId) ? repo.getAttachment(attId) : undefined;
+    const file = row ? resolveExisting(attachmentsRoot, row) : null;
+    if (!row || !file) throw new HttpError(404, "attachment not found");
+    const ascii = row.name.replace(/[^\x20-\x7e]|["\\%;]/g, "_");
+    const star = encodeURIComponent(row.name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+    return reply
+      .header("content-type", row.mime)
+      .header("content-length", fs.statSync(file).size)
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-security-policy", "default-src 'none'; img-src 'self'; sandbox")
+      .header("cache-control", "private, no-store")
+      .header("content-disposition", `${row.kind === "pdf" ? "attachment" : "inline"}; filename="${ascii}"; filename*=UTF-8''${star}`)
+      .send(fs.createReadStream(file));
+  });
+
   app.get("/api/agents/activity", async () => engine.agentActivity());
+
+  // ------------------------------------------------------------ project memory + GitHub context (design 2026-11-29 §8)
+
+  app.get("/api/projects/:id/memory", async (req, reply) => {
+    const p = requireProject(req.params);
+    const f = memory.read(p.id);
+    reply.header("cache-control", "no-store");
+    return {
+      exists: f.exists, content: f.content, etag: f.etag, sizeBytes: f.sizeBytes, updatedAt: f.updatedAt,
+      externallyModified: f.externallyModified,
+      entryCount: memory.entryCount(f.content), pendingEntries: repo.listPendingMemoryEntries(p.id).length,
+      path: memory.paths(p.id).file,
+    };
+  });
+
+  app.put("/api/projects/:id/memory", async (req, reply) => {
+    const p = requireProject(req.params);
+    const b = parse(MemoryPutBody, req.body, "body");
+    if (Buffer.byteLength(b.content, "utf8") > MAX_MEMORY_BYTES) throw new HttpError(413, `memory is larger than ${MAX_MEMORY_BYTES / 1024} KiB`);
+    if (b.content.includes("\0")) throw new HttpError(400, "invalid body", [{ path: "content", message: "must not contain NUL characters" }]);
+    const r = await memory.write(p.id, b.content, b.baseEtag);
+    if (!r.ok) return reply.code(409).send({ error: "memory changed", current: r.current });
+    if (r.changed) req.log.info({ projectId: p.id, bytes: Buffer.byteLength(b.content, "utf8") }, "project memory edited");
+    return { etag: r.etag, updatedAt: r.updatedAt };
+  });
+
+  app.post("/api/projects/:id/memory/ack", async (req, reply) => {
+    const p = requireProject(req.params);
+    const b = parse(MemoryAckBody, req.body, "body");
+    const r = await memory.acknowledge(p.id, b.etag);
+    if (!r.ok) return reply.code(409).send({ error: "memory changed", current: r.current });
+    req.log.info({ projectId: p.id }, "external memory change acknowledged");
+    return { etag: r.etag };
+  });
+
+  app.post("/api/projects/:id/memory/init", async (req, reply) => {
+    const row = requireProject(req.params);
+    const cur = memory.read(row.id);
+    if (cur.exists && cur.content.trim()) throw new HttpError(409, "memory already exists");
+    const project = toProject(row);
+    const branch = project.settings.defaultBranch;
+    let commits: string[] = [];
+    if (BRANCH_ARG_RE.test(branch)) {
+      // R2: hashes only; commit subjects are not persisted into memory.
+      const r = await git(project.path, ["log", "--format=%h", "-n", "15", branch, "--"]).catch(() => null);
+      if (r?.code === 0) commits = r.stdout.split("\n").map((l) => l.trim()).filter((l) => /^[0-9a-f]{4,40}$/.test(l));
+    }
+    const gh = await github.get(row).catch(() => null); // refreshes once when older than the TTL
+    const lines = initEntryLines({ project: row, defaultBranch: branch, tasks: repo.listTasks({ projectId: row.id }), commits, github: gh });
+    const r = await memory.seed(row, lines);
+    if (!r.ok) throw new HttpError(409, r.error);
+    req.log.info({ projectId: row.id }, "project memory initialized");
+    return reply.code(201).send({ etag: r.etag });
+  });
+
+  app.get("/api/projects/:id/github", async (req, reply) => {
+    const p = requireProject(req.params);
+    reply.header("cache-control", "no-store");
+    return github.status(p);
+  });
+
+  app.post("/api/projects/:id/github/refresh", async (req, reply) => {
+    const p = requireProject(req.params);
+    const r = await github.refresh(p);
+    if ("retryAfterSec" in r) {
+      return reply.code(429).header("retry-after", String(r.retryAfterSec)).send({ error: "GitHub was refreshed moments ago; try again shortly", retryAfterSec: r.retryAfterSec });
+    }
+    reply.header("cache-control", "no-store");
+    return r;
+  });
 
   registerStream(app, bus, o.heartbeatMs ?? HEARTBEAT_MS);
 
@@ -210,7 +346,64 @@ export function buildServer(o: ServerOptions): FastifyInstance {
   app.post("/api/tasks/:id/messages", async (req, reply) => {
     const id = taskId(req.params);
     const b = parse(MessageBody, req.body, "body");
-    return result(reply, await engine.ownerMessage(id, b.text));
+    const ids = b.attachmentIds ?? [];
+    for (const attId of ids) {
+      const a = repo.getAttachment(attId);
+      if (!a || a.task_id !== id || a.message_id !== null) throw new HttpError(409, `attachment ${attId} is not available`);
+    }
+    const r = await engine.ownerMessage(id, b.text, ids);
+    if (r.ok && ids.length) req.log.info({ taskId: id, count: ids.length }, "attachments claimed");
+    return result(reply, r);
+  });
+
+  // Raw-bytes upload (no multipart): an encapsulated plugin gives this route its own octet-stream parser
+  // and a 10 MiB limit while the app-wide limit stays 1 MiB. Hooks and the error handler are inherited.
+  app.register(async (scope) => {
+    scope.removeAllContentTypeParsers(); // anything but octet-stream is refused (415) before it is parsed
+    scope.addContentTypeParser("application/octet-stream", { parseAs: "buffer", bodyLimit: MAX_ATTACHMENT_BYTES }, (_req, body, done) => done(null, body));
+    scope.post("/api/tasks/:id/attachments", { bodyLimit: MAX_ATTACHMENT_BYTES }, async (req, reply) => {
+      const id = taskId(req.params);
+      const q = parse(UploadQuery, req.query, "query");
+      const task = requireTask(id);
+      if (task.stage !== "refining") throw new HttpError(409, `attachments can only be added while refining (stage ${task.stage})`);
+      if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/octet-stream")) {
+        throw new HttpError(415, "send the file as application/octet-stream");
+      }
+      const name = sanitizeName(q.name);
+      if (!name) throw new HttpError(400, "invalid file name");
+      const bytes = req.body;
+      if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw new HttpError(400, "file is empty");
+      if (repo.countStagedAttachments(id) >= MAX_STAGED_PER_TASK) throw new HttpError(409, `too many unsent attachments (max ${MAX_STAGED_PER_TASK}); send or remove some first`);
+      const c = classify(name, bytes);
+      if ("error" in c) {
+        req.log.info({ taskId: id, reason: "rejected" }, "attachment rejected");
+        throw new HttpError(415, c.error);
+      }
+      const attId = repo.newAttachmentId();
+      const parts = { id: attId, task_id: id, ext: c.ext };
+      writeAttachment(attachmentsRoot, parts, bytes); // file first, row second: a crash leaves a row-less file for the sweeper
+      let row: AttachmentRow | undefined;
+      try {
+        row = repo.insertAttachmentIfRoom({ id: attId, taskId: id, name, kind: c.kind, mime: c.mime, ext: c.ext, sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }, MAX_STAGED_PER_TASK);
+      } catch (e) { removeAttachmentFile(attachmentsRoot, parts); throw e; }
+      if (!row) { // lost a race with a concurrent upload: the cap is enforced atomically with the insert
+        removeAttachmentFile(attachmentsRoot, parts);
+        throw new HttpError(409, `too many unsent attachments (max ${MAX_STAGED_PER_TASK}); send or remove some first`);
+      }
+      req.log.info({ taskId: id, attachmentId: attId, kind: c.kind, sizeBytes: bytes.length }, "attachment staged");
+      return reply.code(201).send({ attachment: { ...attachmentDto(row), createdAt: row.created_at } });
+    });
+  });
+
+  app.delete("/api/tasks/:id/attachments/:attId", async (req, reply) => {
+    const p = parse(TaskAttParams, req.params, "path");
+    const id = taskId({ id: p.id });
+    const a = ULID_RE.test(p.attId) ? repo.getAttachment(p.attId) : undefined;
+    if (!a || a.task_id !== id) throw new HttpError(404, "attachment not found");
+    if (a.message_id !== null) throw new HttpError(409, "attachment was already sent");
+    repo.deleteAttachment(a.id);
+    removeAttachmentFile(attachmentsRoot, a);
+    return reply.code(204).send();
   });
 
   app.post("/api/tasks/:id/lock", async (req, reply) => result(reply, await engine.lock(taskId(req.params))));
