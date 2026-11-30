@@ -48,7 +48,7 @@ export interface AttachmentRow { id: string; task_id: string; message_id: string
 export interface DecisionRow { id: string; task_id: string; subtask_id: string | null; kind: string; card_json: string; status: string; answer_json: string | null; created_at: string; answered_at: string | null; resume_job_json?: string | null; reviewed_sha?: string | null }
 export interface EventRow { id: number; task_id: string | null; type: string; payload_json: string; created_at: string }
 export interface SnapshotRow { id: string; task_id: string; phase: string; json: string; created_at: string }
-export interface RunnerStateRow { runner: string; paused_until: string | null; backoff_level: number }
+export interface RunnerStateRow { runner: string; paused_until: string | null; backoff_level: number; pause_generation: number }
 export interface PendingEffectRow { id: string; task_id: string; job_id: string | null; payload_json: string; status: 'pending'|'done'|'failed'|'cancelled'; error: string | null; created_at: string; finished_at: string | null }
 export type MemoryTrigger = 'locked'|'approved'|'pr_opened'|'cancelled'|'init';
 export interface MemoryEntryRow { id: string; project_id: string; task_id: string | null; job_id: string | null; trigger: MemoryTrigger; source: 'agent'|'engine'; body_md: string; status: 'pending'|'applied'; created_at: string; applied_at: string | null }

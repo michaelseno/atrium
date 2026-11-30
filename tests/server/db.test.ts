@@ -93,9 +93,44 @@ describe("db", () => {
     repo.insertSnapshot({ taskId: t.id, phase: "plan", json: { a: 1 } });
     expect(repo.listSnapshots(t.id)).toHaveLength(1);
     repo.setRunnerState("claude-cli", { pausedUntil: "x", backoffLevel: 2 });
-    expect(repo.getRunnerState("claude-cli")).toEqual({ runner: "claude-cli", paused_until: "x", backoff_level: 2 });
+    expect(repo.getRunnerState("claude-cli")).toEqual({ runner: "claude-cli", paused_until: "x", backoff_level: 2, pause_generation: 1 });
     repo.setSetting("concurrency", 2);
     expect(repo.getSetting("concurrency")).toBe(2);
+  });
+
+  it("preserves an existing pause when adding generations and clears only the expected generation", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-db-"));
+    try {
+      const file = path.join(dir, "atrium.db");
+      const raw = new Database(file);
+      const migrations = path.join(__dirname, "../../src/server/db/migrations");
+      for (const migration of fs.readdirSync(migrations).sort().filter((name) => /^00[1-6]_/.test(name))) {
+        raw.exec(fs.readFileSync(path.join(migrations, migration), "utf8"));
+      }
+      raw.exec("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
+      raw.exec("INSERT INTO schema_version VALUES (6, 'x')");
+      const runner = "claude-cli";
+      const later = "2026-11-28T13:00:00.000Z";
+      const sooner = "2026-11-28T12:30:00.000Z";
+      raw.prepare("INSERT INTO runner_state(runner, paused_until, backoff_level) VALUES (?, ?, ?)").run(runner, later, 2);
+      raw.close();
+
+      const repo = new Repo(openDb(file));
+      try {
+        expect(repo.getRunnerState(runner)).toMatchObject({ paused_until: later, backoff_level: 2, pause_generation: 0 });
+        expect(repo.setRunnerState(runner, { pausedUntil: sooner, backoffLevel: 3 })).toBe(later);
+        repo.clearRunnerPause(runner, 0);
+        expect(repo.getRunnerState(runner)).toMatchObject({ paused_until: later, backoff_level: 3, pause_generation: 1 });
+        repo.clearRunnerPause(runner, 1);
+        expect(repo.getRunnerState(runner)).toMatchObject({ paused_until: null, backoff_level: 0, pause_generation: 1 });
+        expect(repo.setRunnerState(runner, { pausedUntil: sooner, backoffLevel: 1 })).toBe(sooner);
+        expect(repo.getRunnerState(runner)?.pause_generation).toBe(2);
+      } finally {
+        repo.db.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("reopening a file db is idempotent (one schema_version row, wal, no duplicate seeds)", () => {
@@ -106,7 +141,7 @@ describe("db", () => {
       const before = new Repo(db1).db.prepare("SELECT key, value_json FROM settings ORDER BY key").all();
       db1.close();
       const db2 = openDb(file);
-      expect(db2.prepare("SELECT version FROM schema_version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]);
+      expect(db2.prepare("SELECT version FROM schema_version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }]);
       expect(db2.pragma("journal_mode", { simple: true })).toBe("wal");
       expect(db2.prepare("SELECT key, value_json FROM settings ORDER BY key").all()).toEqual(before);
       db2.close();
