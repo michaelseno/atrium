@@ -264,6 +264,161 @@ describe("Engine", () => {
     expect(repo.getRunnerState("claude-cli")).toMatchObject({ paused_until: new Date(clock.t.getTime() + 30 * 60_000).toISOString(), backoff_level: 2 });
   });
 
+  it("preserves a newer limit after a late success and overlapping shorter limits", async () => {
+    const pending: Array<(outcome: RunOutcome) => void> = [];
+    const { repo, bus, engine, runner } = setup(() => new Promise((resolve) => pending.push(resolve)), { concurrency: 3 });
+    const pauses: string[] = [];
+    bus.subscribe((event) => {
+      if (event.type === "runner_paused") pauses.push(JSON.parse(event.payload_json).until);
+    });
+    const { project } = mkProject(repo);
+    for (const title of ["Long limit", "Late success", "Short limit"]) {
+      await engine.createTask({ projectId: project.id, title, idea: "i" });
+    }
+    const tick = engine.tick();
+    await until(() => runner.calls.length === 3);
+    const later = new Date(T0.getTime() + 60 * 60_000);
+    const sooner = new Date(T0.getTime() + 30 * 60_000);
+    try {
+      pending[0]!({ kind: "limit", resetAt: later, raw: "limit" });
+      await until(() => repo.listJobs({ status: "waiting_runner" }).length === 1);
+      pending[1]!(done({ specMarkdown: "# Spec", readyToLock: true }));
+      await until(() => repo.listJobs({ status: "done" }).length === 1);
+      const afterSuccess = repo.getRunnerState("claude-cli");
+      pending[2]!({ kind: "limit", resetAt: sooner, raw: "limit" });
+      await tick;
+
+      expect(afterSuccess).toMatchObject({ paused_until: later.toISOString(), backoff_level: 1 });
+      expect(repo.getRunnerState("claude-cli")).toMatchObject({ paused_until: later.toISOString(), backoff_level: 2 });
+      expect(repo.listJobs({ status: "waiting_runner" }).map((j) => j.not_before)).toEqual([
+        later.toISOString(), later.toISOString(),
+      ]);
+      expect(pauses).toEqual([later.toISOString(), later.toISOString()]);
+    } finally {
+      for (const resolve of pending) resolve({ kind: "error", message: "test cleanup", raw: "" });
+      await tick;
+    }
+  });
+
+  it("admits one recovery probe and keeps bulk work paused after a runner error", async () => {
+    const pending: Array<(outcome: RunOutcome) => void> = [];
+    let cleaningUp = false;
+    const resetAt = new Date(T0.getTime() + 60 * 60_000);
+    const { repo, engine, runner, clock } = setup((_, call) => {
+      if (call === 1) return { kind: "limit", resetAt, raw: "limit" };
+      if (!cleaningUp && (call === 2 || call === 3)) return new Promise((resolve) => pending.push(resolve));
+      return done({ specMarkdown: "# Spec", readyToLock: true });
+    }, { concurrency: 3 });
+    const { project } = mkProject(repo);
+    await engine.createTask({ projectId: project.id, title: "Limit", idea: "i" });
+    await engine.tick();
+    for (const title of ["Pending 1", "Pending 2", "Pending 3"]) {
+      await engine.createTask({ projectId: project.id, title, idea: "i" });
+    }
+    clock.t = resetAt;
+    const first = engine.tick();
+    await until(() => runner.calls.length >= 2);
+    // A concurrent tick must also observe the occupied probe slot.
+    const concurrent = engine.tick();
+    try {
+      expect(repo.listJobs({ status: "running" })).toHaveLength(1);
+      pending[0]!({ kind: "error", message: "CLI failed", raw: "" });
+      await Promise.all([first, concurrent]);
+      expect(runner.calls).toHaveLength(2);
+      const retryAt = new Date(resetAt.getTime() + 30 * 60_000);
+      expect(repo.getRunnerState("claude-cli")?.paused_until).toBe(retryAt.toISOString());
+      await engine.tick();
+      expect(runner.calls).toHaveLength(2);
+
+      clock.t = retryAt;
+      const second = engine.tick();
+      await until(() => runner.calls.length === 3);
+      pending[1]!(done({ specMarkdown: "# Spec", readyToLock: true }));
+      await second;
+      expect(repo.getRunnerState("claude-cli")?.paused_until).toBeNull();
+
+      const resumed = engine.tick();
+      expect(repo.listJobs({ status: "running" })).toHaveLength(3);
+      await resumed;
+      expect(runner.calls).toHaveLength(6);
+    } finally {
+      cleaningUp = true;
+      for (const resolve of pending) resolve({ kind: "error", message: "test cleanup", raw: "" });
+      await Promise.all([first, concurrent]);
+    }
+  });
+
+  it("retains the pause across database reopening and waits for persisted running work", async () => {
+    const file = path.join(tmp, `pause${n++}.db`);
+    const before = new Repo(openDb(file));
+    const resetAt = new Date(T0.getTime() + 60 * 60_000);
+    const first = setup(() => ({ kind: "limit", resetAt, raw: "limit" }), { repo: before, concurrency: 3 });
+    const { project } = mkProject(before);
+    const limited = await first.engine.createTask({ projectId: project.id, title: "Limit", idea: "i" });
+    await first.engine.tick();
+    const interrupted = await first.engine.createTask({ projectId: project.id, title: "Interrupted", idea: "i" });
+    const interruptedJob = before.listJobs({ taskId: interrupted.id })[0]!;
+    const interruptedRun = before.insertRun({ jobId: interruptedJob.id, runner: interruptedJob.runner });
+    before.updateJob(interruptedJob.id, { status: "running", runId: interruptedRun.id });
+    before.db.close();
+
+    const repo = new Repo(openDb(file));
+    try {
+      const { engine, runner, clock } = setup(() => done({ specMarkdown: "# Spec", readyToLock: true }), { repo, dataDir: first.dataDir });
+      await engine.tick();
+      expect(runner.calls).toHaveLength(0);
+      expect(repo.listJobs({ taskId: limited.id })[0]).toMatchObject({ status: "waiting_runner", not_before: resetAt.toISOString() });
+
+      clock.t = resetAt;
+      await engine.tick();
+      expect(runner.calls).toHaveLength(0);
+      await engine.recover();
+      expect(repo.getRun(interruptedRun.id)?.status).toBe("interrupted");
+      await engine.tick();
+      expect(runner.calls).toHaveLength(1);
+      expect(repo.getRunnerState("claude-cli")?.paused_until).toBeNull();
+      await engine.tick();
+      expect(runner.calls).toHaveLength(2);
+    } finally {
+      repo.db.close();
+    }
+  });
+
+  it("backs off a cancelled probe even when its CLI later returns success", async () => {
+    let completeProbe!: (outcome: RunOutcome) => void;
+    const { repo, engine, runner, clock } = setup((_, call) => {
+      if (call === 1) return { kind: "limit", resetAt: new Date(T0.getTime() - 60_000), raw: "past reset" };
+      if (call === 2) return new Promise((resolve) => { completeProbe = resolve; });
+      return done({ specMarkdown: "# Spec", readyToLock: true });
+    }, { concurrency: 3 });
+    const { project } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "Cancelled probe", idea: "i" });
+    await engine.tick();
+    const resetAt = new Date(T0.getTime() + 15 * 60_000);
+    expect(repo.getRunnerState("claude-cli")?.paused_until).toBe(resetAt.toISOString());
+
+    clock.t = resetAt;
+    const probe = engine.tick();
+    await until(() => runner.calls.length === 2);
+    try {
+      expect((await engine.cancelTask(task.id)).ok).toBe(true);
+      await engine.createTask({ projectId: project.id, title: "Other pending task", idea: "i" });
+      await engine.tick();
+      expect(runner.calls).toHaveLength(2);
+      expect(runner.calls[1]?.signal?.aborted).toBe(true);
+
+      completeProbe(done({ specMarkdown: "# Spec", readyToLock: true }));
+      await probe;
+      const retryAt = new Date(resetAt.getTime() + 30 * 60_000);
+      expect(repo.getRunnerState("claude-cli")?.paused_until).toBe(retryAt.toISOString());
+      await engine.tick();
+      expect(runner.calls).toHaveLength(2);
+    } finally {
+      completeProbe({ kind: "error", message: "test cleanup", raw: "" });
+      await probe;
+    }
+  });
+
   it("recovers running jobs on boot", async () => {
     // Engine 1 "crashes" while dev-backend is running: the dev already edited the worktree.
     let release!: (o: RunOutcome) => void;

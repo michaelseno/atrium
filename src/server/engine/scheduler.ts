@@ -11,7 +11,7 @@
  */
 import type { Repo } from "../db/repo";
 import type { EventBus } from "../events/bus";
-import type { AgentResult, DecisionCard, JobRow, JobSpec, PendingEffectRow, Role, TaskRow } from "../domain/types";
+import type { AgentResult, DecisionCard, JobRow, JobSpec, PendingEffectRow, Role, RunnerStateRow, TaskRow } from "../domain/types";
 import type { Runner, RunOutcome } from "../runners/types";
 import { nextBackoff } from "../runners/limits";
 import { loadAgents, type AgentDef } from "../agents/loader";
@@ -91,7 +91,7 @@ export class Engine {
   private readonly ctx: EffectsCtx;
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly pending = new Map<string, number>();
-  private readonly active = new Map<string, { taskId: string; mode: JobRow["mode"]; promise: Promise<void>; abort: AbortController }>();
+  private readonly active = new Map<string, { taskId: string; mode: JobRow["mode"]; runner: JobRow["runner"]; promise: Promise<void>; abort: AbortController }>();
   readonly memory: MemoryStore;
   readonly github: GitHubContext;
   private timer: NodeJS.Timeout | undefined;
@@ -189,9 +189,14 @@ export class Engine {
     const slots = settings.concurrency - this.active.size;
     if (slots <= 0) return;
 
-    const busy = new Set<string>([...this.active.values()].map((a) => a.taskId));
+    const active = [...this.active.values()];
+    const busy = new Set(active.map((a) => a.taskId));
+    const runningRunners = new Set(active.map((a) => a.runner));
     for (const id of this.pending.keys()) busy.add(id);
-    for (const j of this.repo.listJobs({ status: "running" })) if (j.task_id) busy.add(j.task_id);
+    for (const j of this.repo.listJobs({ status: "running" })) {
+      if (j.task_id) busy.add(j.task_id);
+      runningRunners.add(j.runner);
+    }
     for (const e of [...this.repo.listEffects({ status: "pending" }), ...this.repo.listEffects({ status: "failed" })]) busy.add(e.task_id);
 
     const candidates = [...this.repo.listJobs({ status: "queued" }), ...this.repo.listJobs({ status: "waiting_runner" })]
@@ -204,14 +209,19 @@ export class Engine {
       if (started.length >= slots) break;
       if (!job.task_id || busy.has(job.task_id)) continue;
       const rs = this.repo.getRunnerState(job.runner);
-      if (rs?.paused_until && rs.paused_until > nowIso) {
-        this.wait(job, "limit", rs.paused_until);
-        continue;
+      if (rs?.paused_until) {
+        if (rs.paused_until > nowIso) {
+          this.wait(job, "limit", rs.paused_until);
+          continue;
+        }
+        // An expired pause allows one probe after any earlier work has settled.
+        if (runningRunners.has(job.runner)) continue;
       }
       const g = checkGuardrails(this.repo, job, now);
       if (!g.ok) { this.wait(job, g.reason, g.until.toISOString()); continue; }
       busy.add(job.task_id);
-      const p = this.startJob(job);
+      runningRunners.add(job.runner);
+      const p = this.startJob(job, rs);
       started.push(p);
     }
     await Promise.all(started);
@@ -239,7 +249,7 @@ export class Engine {
   }
 
   /** Mark running and record the run synchronously (guardrails count it), then run in the background. */
-  private startJob(job: JobRow): Promise<void> {
+  private startJob(job: JobRow, runnerState: RunnerStateRow | undefined): Promise<void> {
     const startedAt = this.now().toISOString();
     const def = this.agents.get(job.role);
     const run = this.repo.db.transaction(() => {
@@ -252,21 +262,42 @@ export class Engine {
       return r;
     })();
     const abort = new AbortController();
-    const promise = this.execute(job, run.id, def, abort.signal)
+    let interrupted = false;
+    const promise = this.execute(job, run.id, def, abort.signal, runnerState?.pause_generation ?? 0)
       .catch((e) => {
         this.engineError(`job ${job.id}`, e);
-        if (isCrash(e)) return; // simulated process death: a dead process writes nothing
+        interrupted = isCrash(e);
+        if (interrupted) return; // simulated process death: a dead process writes nothing
         // The result could not be applied (the transaction rolled back): don't leave the job running.
         try {
           this.failAndEscalate(job, run.id, `${job.role}/${job.mode}`, (e as Error)?.message ?? String(e));
         } catch (e2) { this.engineError(`escalating job ${job.id}`, e2); }
       })
+      .then(() => {
+        if (!interrupted && runnerState?.paused_until) this.backOffUnconfirmedProbe(job.runner, runnerState);
+      })
       .finally(() => { this.active.delete(job.id); this.wake(); });
-    this.active.set(job.id, { taskId: job.task_id!, mode: job.mode, promise, abort });
+    this.active.set(job.id, { taskId: job.task_id!, mode: job.mode, runner: job.runner, promise, abort });
     return promise;
   }
 
-  private async execute(job: JobRow, runId: string, def: AgentDef | undefined, signal: AbortSignal): Promise<void> {
+  private pauseRunner(runner: string, level: number, resetAt: Date | null): string {
+    const now = this.now().getTime();
+    const deadline = resetAt && resetAt.getTime() > now ? resetAt : new Date(now + nextBackoff(level) * 60_000);
+    return this.repo.setRunnerState(runner, { pausedUntil: deadline.toISOString(), backoffLevel: level + 1 });
+  }
+
+  private backOffUnconfirmedProbe(runner: string, dispatched: RunnerStateRow): void {
+    this.repo.db.transaction(() => {
+      const current = this.repo.getRunnerState(runner);
+      // A successful probe clears the pause and a rate-limited probe advances the generation.
+      if (!current?.paused_until || current.pause_generation !== dispatched.pause_generation) return;
+      const until = this.pauseRunner(runner, current.backoff_level, null);
+      this.bus.append(null, "runner_paused", { runner, until });
+    })();
+  }
+
+  private async execute(job: JobRow, runId: string, def: AgentDef | undefined, signal: AbortSignal, pauseGeneration: number): Promise<void> {
     const outcome = await this.invokeRunner(job, def, signal);
     const cliVersion = this.runner.cliVersion ? await this.runner.cliVersion().catch(() => null) : null;
     const taskId = job.task_id!;
@@ -285,9 +316,7 @@ export class Engine {
         if (stillCurrent()) return this.dropped(job, runId);
         this.repo.db.transaction(() => {
           const rs = this.repo.getRunnerState(job.runner);
-          const level = rs?.backoff_level ?? 0;
-          const until = (outcome.resetAt ?? new Date(this.now().getTime() + nextBackoff(level) * 60_000)).toISOString();
-          this.repo.setRunnerState(job.runner, { pausedUntil: until, backoffLevel: level + 1 });
+          const until = this.pauseRunner(job.runner, rs?.backoff_level ?? 0, outcome.resetAt);
           endRun({ status: "limit", rawOutput: outcome.raw });
           this.repo.updateJob(job.id, { status: "waiting_runner", waitReason: "limit", notBefore: until, runId: null });
           this.bus.append(null, "runner_paused", { runner: job.runner, until });
@@ -301,10 +330,8 @@ export class Engine {
     if (outcome.kind === "error") result = { error: outcome.message };
     else result = parseResult(outcome.text, job.role, job.mode);
 
-    const okRun = outcome.kind === "ok";
     const resetRunner = () => {
-      const rs = this.repo.getRunnerState(job.runner);
-      if (okRun && rs && (rs.backoff_level > 0 || rs.paused_until)) this.repo.setRunnerState(job.runner, { pausedUntil: null, backoffLevel: 0 });
+      if (outcome.kind === "ok") this.repo.clearRunnerPause(job.runner, pauseGeneration);
     };
     const usage = outcome.kind === "ok" ? outcome.usage : undefined;
 

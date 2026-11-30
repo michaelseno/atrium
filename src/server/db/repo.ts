@@ -294,9 +294,19 @@ export class Repo {
   getRunnerState(runner: string): RunnerStateRow | undefined {
     return this.db.prepare("SELECT * FROM runner_state WHERE runner = ?").get(runner) as RunnerStateRow | undefined;
   }
-  setRunnerState(runner: string, s: { pausedUntil: string | null; backoffLevel: number }): void {
-    this.db.prepare("INSERT INTO runner_state(runner,paused_until,backoff_level) VALUES (?,?,?) ON CONFLICT(runner) DO UPDATE SET paused_until=excluded.paused_until, backoff_level=excluded.backoff_level")
-      .run(runner, s.pausedUntil, s.backoffLevel);
+  setRunnerState(runner: string, s: { pausedUntil: string; backoffLevel: number }): string {
+    const result = this.db.prepare(`INSERT INTO runner_state(runner, paused_until, backoff_level, pause_generation)
+      VALUES (?, ?, ?, 1)
+      ON CONFLICT(runner) DO UPDATE SET
+        paused_until = MAX(COALESCE(runner_state.paused_until, excluded.paused_until), excluded.paused_until),
+        backoff_level = excluded.backoff_level,
+        pause_generation = runner_state.pause_generation + 1
+      RETURNING paused_until`).get(runner, s.pausedUntil, s.backoffLevel) as { paused_until: string };
+    return result.paused_until;
+  }
+  clearRunnerPause(runner: string, generation: number): void {
+    this.db.prepare(`UPDATE runner_state SET paused_until = NULL, backoff_level = 0
+      WHERE runner = ? AND pause_generation = ? AND paused_until IS NOT NULL`).run(runner, generation);
   }
 
   // settings
