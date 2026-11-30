@@ -16,6 +16,7 @@ import type { Repo } from "../db/repo";
 import type { EventBus } from "../events/bus";
 import type { GithubContextRow, ProjectRow } from "../domain/types";
 import { buildGhEnv } from "../runners/env";
+import { INVISIBLE_FORMAT } from "./memory";
 
 export const GH_TIMEOUT_MS = 15_000;
 export const GH_MAX_BUFFER = 4 * 1024 * 1024;
@@ -49,6 +50,7 @@ const validNumber = (n: number) => Number.isInteger(n) && n >= 1 && n <= 999_999
 export const ghArgv = {
   issueList: (t: RepoTarget) => ["issue", "list", "-R", t.target, "--state", "open", "--limit", String(LIST_LIMIT), "--json", "number,title,labels,updatedAt,author,url"],
   prList: (t: RepoTarget) => ["pr", "list", "-R", t.target, "--state", "open", "--limit", String(LIST_LIMIT), "--json", "number,title,headRefName,isDraft,updatedAt,url,author"],
+  // authorAssociation is not a top-level field of `gh issue|pr view --json` (gh 2.89); comments carry it.
   issueView: (n: number, t: RepoTarget) => {
     if (!validNumber(n)) throw new Error(`invalid issue number ${n}`);
     return ["issue", "view", String(n), "-R", t.target, "--json", "number,title,state,body,url,author,labels,comments"];
@@ -87,14 +89,42 @@ export function sanitizeReason(s: string): string {
 }
 
 class GhError extends Error {}
+/** gh's messages for a number that is a PR, or does not exist as an issue. */
+const NOT_AN_ISSUE = /not found|could not resolve|is a pull request|not an issue|no issue/i;
+
+// ---------------------------------------------------------------- audience (R3)
+
+export type GitHubAudience = "full" | "restricted";
+/** Roles that may see third-party titles and referenced items in full (planning, coordination, review). */
+const FULL_ROLES = new Set(["po", "architect", "coordinator", "design-reviewer", "security-reviewer", "quality-reviewer"]);
+/**
+ * R3 (owner decision 2026-11-30): the full GitHub section only for planning / coordinating / reviewing roles
+ * that neither write files nor run project commands; every other role (dev-*, qa, and any role with Bash,
+ * e.g. security-reviewer's lint) gets counts plus collaborator-authored referenced items only.
+ */
+export function githubAudience(def: { role: string; access: string; tools: string[] }): GitHubAudience {
+  const runsCommands = def.tools.some((t) => t.trim().toLowerCase().startsWith("bash"));
+  return FULL_ROLES.has(def.role) && def.access !== "write" && !runsCommands ? "full" : "restricted";
+}
 
 // ---------------------------------------------------------------- data
 
 export interface GhIssue { number: number; title: string; labels: string[]; updatedAt: string; author: string | null; url: string }
 export interface GhPr { number: number; title: string; headRefName: string; isDraft: boolean; updatedAt: string; author: string | null; url: string }
-export interface GhComment { author: string | null; createdAt: string; body: string }
+/** Comment authors GitHub reports as trusted for this repository (R3). */
+export const TRUSTED_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"] as const;
+export interface GhComment { author: string | null; createdAt: string; body: string; /** authorAssociation is OWNER / MEMBER / COLLABORATOR */ trusted: boolean }
 export type GhRefItem =
-  | { number: number; kind: "issue" | "pr"; title: string; state: string; url: string; author: string | null; body: string; comments: GhComment[] }
+  | {
+    number: number; kind: "issue" | "pr"; title: string; state: string; url: string; author: string | null; body: string;
+    /**
+     * The issue / PR author is a known collaborator: `gh issue|pr view --json` has no authorAssociation for
+     * the author (gh 2.89), so this is true only when the author is the repo owner or one of the fetched
+     * comments by the same login carries a trusted association. Otherwise the body is treated as untrusted.
+     */
+    authorTrusted: boolean;
+    comments: GhComment[];
+  }
   | { number: number; error: string };
 
 export type GitHubState = "ok" | "stale" | "unavailable" | "none";
@@ -114,7 +144,8 @@ const prSchema = z.object({
   number: z.number().int(), title: str, headRefName: z.string().default(""), isDraft: z.boolean().default(false),
   updatedAt: z.string(), author, url: z.string(),
 });
-const commentSchema = z.object({ author, createdAt: z.string().default(""), body: z.string().default("") });
+const commentSchema = z.object({ author, createdAt: z.string().default(""), body: z.string().default(""), authorAssociation: z.string().optional() })
+  .transform((c) => ({ author: c.author, createdAt: c.createdAt, body: c.body, trusted: (TRUSTED_ASSOCIATIONS as readonly string[]).includes(c.authorAssociation ?? "") }));
 const viewSchema = z.object({
   number: z.number().int(), title: str, state: z.string().default(""), body: z.string().nullable().default("").transform((b) => b ?? ""),
   url: z.string(), author, comments: z.array(commentSchema).default([]),
@@ -224,10 +255,17 @@ export class GitHubContext {
       let item: GhRefItem;
       try {
         let raw: unknown; let kind: "issue" | "pr" = "issue";
-        try { raw = await this.run(ghArgv.issueView(n, t)); } catch { kind = "pr"; raw = await this.run(ghArgv.prView(n, t)); }
+        try { raw = await this.run(ghArgv.issueView(n, t)); } catch (e) {
+          // R9: only "not an issue / not found" falls back to pr view — never a timeout or auth error (no double wait).
+          if (!(e instanceof GhError) || !NOT_AN_ISSUE.test(e.message)) throw e;
+          kind = "pr"; raw = await this.run(ghArgv.prView(n, t));
+        }
         const v = viewSchema.safeParse(raw);
         if (!v.success || !urlOk(v.data.url, t)) throw new GhError("unexpected gh output");
-        item = { number: n, kind, title: v.data.title, state: v.data.state, url: v.data.url, author: v.data.author, body: v.data.body, comments: v.data.comments.slice(-3) };
+        const login = v.data.author?.toLowerCase() ?? null;
+        const authorTrusted = login !== null && (login === t.owner.toLowerCase()
+          || v.data.comments.some((c) => c.trusted && c.author?.toLowerCase() === login));
+        item = { number: n, kind, title: v.data.title, state: v.data.state, url: v.data.url, author: v.data.author, body: v.data.body, authorTrusted, comments: v.data.comments.slice(-3) };
       } catch (e) {
         item = { number: n, error: sanitizeReason((e as Error).message) || "could not be loaded" };
       }
@@ -304,13 +342,13 @@ const MAX_TITLE = 200;
 const MAX_BODY = 2048;
 const MAX_COMMENT = 500;
 const oneLine = (s: string, max = MAX_TITLE) => {
-  const t = String(s).replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
+  const t = String(s).replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").replace(INVISIBLE_FORMAT, "").replace(/\s+/g, " ").trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 };
 const day = (iso: string) => (iso ? iso.slice(0, 10) : "?");
 const byteLen = (s: string) => Buffer.byteLength(s, "utf8");
 function cut(s: string, max: number): string {
-  const b = Buffer.from(s, "utf8");
+  const b = Buffer.from(s.replace(INVISIBLE_FORMAT, ""), "utf8");
   return b.length <= max ? s : `${b.subarray(0, max).toString("utf8").replace(/�$/, "")}…[truncated]`;
 }
 function age(fromIso: string, now: Date): string {
@@ -319,40 +357,52 @@ function age(fromIso: string, now: Date): string {
 }
 
 /**
- * Text of the prompt's GitHub section (fenced by the caller), within PROMPT_GITHUB_BUDGET bytes:
- * header (fetch time / stale / unavailable reason), open PRs (≤ 15) and issues (≤ 20, newest first),
- * then referenced items (≤ 3, own 6 KiB sub-budget, bodies ≤ 2 KiB, last 3 comments ≤ 500 chars).
+ * Text of the prompt's GitHub section (fenced by the caller), within PROMPT_GITHUB_BUDGET bytes.
+ * Audience "full": header (fetch time / stale / unavailable reason), open PRs (≤ 15) and issues (≤ 20,
+ * newest first) by title, then referenced items (≤ 3, own 6 KiB sub-budget): title always, body only from a
+ * trusted author, comments only from OWNER / MEMBER / COLLABORATOR (others replaced by a placeholder).
+ * Audience "restricted" (R3): header, counts only (no third-party titles), and only referenced items whose
+ * author is trusted, with trusted comments only.
  */
-export function renderGitHubForPrompt(project: ProjectRow, st: GitHubStatus, refs: GhRefItem[], now: Date = new Date(), budget = PROMPT_GITHUB_BUDGET): string {
+export function renderGitHubForPrompt(project: ProjectRow, st: GitHubStatus, refs: GhRefItem[], now: Date = new Date(), budget = PROMPT_GITHUB_BUDGET, audience: GitHubAudience = "full"): string {
   const t = validateRepo(project.github_repo);
   if (st.status === "none" || !t) return `No GitHub repository for this project (${st.reason ?? "no GitHub remote"}).`;
   if (st.status === "unavailable") return `GitHub unavailable: ${st.reason ?? "unknown error"}`;
   const header = st.status === "stale"
     ? `Repository ${t.target} · STALE data fetched ${st.fetchedAt} (${age(st.fetchedAt!, now)}); refresh failed: ${st.reason ?? "unknown error"}`
     : `Repository ${t.target} · fetched ${st.fetchedAt}`;
+  const full = audience === "full";
 
   let refText = "";
   if (refs.length) {
     const blocks: string[] = [];
     for (const r of refs) {
       if ("error" in r) { blocks.push(`#### #${r.number}: could not be loaded (${oneLine(r.error)})`); continue; }
-      const L = [`#### ${r.kind === "pr" ? "PR" : "Issue"} #${r.number}: ${oneLine(r.title)} (${oneLine(r.state, 20)}) by ${r.author ?? "unknown"}`, r.url];
-      L.push(r.body.trim() ? cut(r.body.trim(), MAX_BODY) : "(no description)");
-      for (const c of r.comments) L.push(`- comment by ${c.author ?? "unknown"} on ${day(c.createdAt)}: ${cut(c.body.trim(), MAX_COMMENT)}`);
+      if (!full && !r.authorTrusted) { blocks.push(`#### #${r.number}: omitted (not authored by a repository collaborator)`); continue; }
+      const L = [`#### ${r.kind === "pr" ? "PR" : "Issue"} #${r.number}: ${oneLine(r.title)} (${oneLine(r.state, 20)}) by ${oneLine(r.author ?? "unknown", 60)}${r.authorTrusted ? "" : " (not a known collaborator)"}`, r.url];
+      if (!r.authorTrusted) L.push("[description omitted: author is not a known repository collaborator]");
+      else L.push(r.body.trim() ? cut(r.body.trim(), MAX_BODY) : "(no description)");
+      for (const c of r.comments) {
+        if (c.trusted) L.push(`- comment by ${oneLine(c.author ?? "unknown", 60)} on ${day(c.createdAt)}: ${cut(c.body.trim(), MAX_COMMENT)}`);
+        else if (full) L.push("- [comment by a non-collaborator omitted]");
+      }
       blocks.push(L.join("\n"));
     }
-    refText = `\n\nReferenced issues / PRs (from the task text and messages):\n${blocks.join("\n\n")}`;
+    refText = `\n\nReferenced issues / PRs (from the owner's task text and messages):\n${blocks.join("\n\n")}`;
     if (byteLen(refText) > PROMPT_REFERENCED_BUDGET) refText = cut(refText, PROMPT_REFERENCED_BUDGET - 16);
   }
+
+  const cap = (n: number) => `${n}${n >= LIST_LIMIT ? "+" : ""}`;
+  if (!full) return `${header}\nOpen pull requests: ${cap(st.openPrCount)} · open issues: ${cap(st.openIssueCount)} (titles are not shown to this role)${refText}`;
 
   const lines: string[] = [];
   let left = budget - byteLen(header) - byteLen(refText) - 64;
   const add = (l: string) => { const n = byteLen(l) + 1; if (n > left) return false; lines.push(l); left -= n; return true; };
   const sorted = <T extends { updatedAt: string }>(a: T[]) => [...a].sort((x, y) => (y.updatedAt ?? "").localeCompare(x.updatedAt ?? ""));
   const sections: [string, string[]][] = [
-    [`Open pull requests (${st.openPrCount}${st.openPrCount >= LIST_LIMIT ? "+" : ""}):`,
+    [`Open pull requests (${cap(st.openPrCount)}):`,
       sorted(st.prs).slice(0, 15).map((p) => `- #${p.number} ${oneLine(p.title)}${p.isDraft ? " [draft]" : ""} (${oneLine(p.headRefName, 100)}) updated ${day(p.updatedAt)} by ${p.author ?? "unknown"}`)],
-    [`Open issues (${st.openIssueCount}${st.openIssueCount >= LIST_LIMIT ? "+" : ""}):`,
+    [`Open issues (${cap(st.openIssueCount)}):`,
       sorted(st.issues).slice(0, 20).map((i) => `- #${i.number} ${oneLine(i.title)}${i.labels.length ? ` [${i.labels.slice(0, 5).map((l) => oneLine(l, 40)).join(", ")}]` : ""} updated ${day(i.updatedAt)} by ${i.author ?? "unknown"}`)],
   ];
   for (const [title, items] of sections) {

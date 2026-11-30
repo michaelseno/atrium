@@ -28,7 +28,7 @@ import {
 import { executeSideEffects } from "./sideEffects";
 import { buildRunRequest, type PromptExtras } from "./runRequest";
 import { MemoryStore, type MemoryFields } from "../context/memory";
-import { extractReferences, GitHubContext, renderGitHubForPrompt, sanitizeReason, validateRepo, type GhRefItem } from "../context/github";
+import { extractReferences, GitHubContext, githubAudience, renderGitHubForPrompt, sanitizeReason, validateRepo, type GhRefItem } from "../context/github";
 import { enqueueMemoryJob, insertAgentEntry, insertEngineEntry, memoryFallback, memoryRoleFor, triggerOf } from "./memoryJobs";
 import { agentActivity, checkGuardrails, type AgentActivity } from "./usage";
 
@@ -404,7 +404,7 @@ export class Engine {
   }
 
   /** Project memory + live GitHub context for a prompt. Never throws: GitHub problems become text. */
-  private async promptExtras(job: JobRow): Promise<PromptExtras> {
+  private async promptExtras(job: JobRow, def: AgentDef): Promise<PromptExtras> {
     const task = job.task_id ? this.repo.getTask(job.task_id) : undefined;
     const project = task ? this.repo.getProject(task.project_id) : undefined;
     if (!task || !project) return { projectMemory: null, github: "GitHub unavailable: project not found" };
@@ -415,12 +415,12 @@ export class Engine {
       const t = validateRepo(project.github_repo);
       let refs: GhRefItem[] = [];
       if (t && (st.status === "ok" || st.status === "stale")) {
-        const msgs = this.repo.listMessages(task.id)
-          .filter((m) => (job.subtask_id ? m.subtask_id === job.subtask_id : m.subtask_id === null)).slice(-50);
-        const numbers = extractReferences([task.title, task.idea, ...msgs.map((m) => m.body)].join("\n"), t);
+        // R3: #N is expanded only from owner-authored text (title, idea, owner messages), never agent messages.
+        const owner = this.repo.listMessages(task.id).filter((m) => m.from_role === "owner").slice(-50);
+        const numbers = extractReferences([task.title, task.idea, ...owner.map((m) => m.body)].join("\n"), t);
         if (numbers.length) refs = await this.github.referenced(project, numbers);
       }
-      return { projectMemory, github: renderGitHubForPrompt(project, st, refs, this.now()) };
+      return { projectMemory, github: renderGitHubForPrompt(project, st, refs, this.now(), undefined, githubAudience(def)) };
     } catch (e) {
       return { projectMemory, github: `GitHub unavailable: ${sanitizeReason((e as Error)?.message ?? String(e)) || "unknown error"}` };
     }
@@ -429,7 +429,7 @@ export class Engine {
   private async invokeRunner(job: JobRow, def: AgentDef | undefined, signal: AbortSignal): Promise<RunOutcome> {
     try {
       if (!def) return { kind: "error", message: `no agent definition for role ${job.role}`, raw: "" };
-      const extras = await this.promptExtras(job);
+      const extras = await this.promptExtras(job, def);
       const req = buildRunRequest(this.repo, job, def, this.opts.dataDir, extras);
       if ("error" in req) return { kind: "error", message: req.error, raw: "" };
       return await this.runner.run({ ...req, signal });
