@@ -42,6 +42,8 @@ const LOG_HEADING = /^## Log[ \t]*$/m;
 export interface MemoryFields { status: string; decisions: string[]; openThreads: string[]; resumeAt: string }
 
 const DELIMS = /<<<(?:END-)?ATRIUM-DATA-[^>\n]*>>>/g;
+/** Bidi overrides/isolates, zero-width and other invisible format characters (R8): they can hide or reorder text. */
+export const INVISIBLE_FORMAT = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\u061C\u180E]/g;
 
 /**
  * One single line of agent / owner / third-party text, safe inside an entry: no newlines or control
@@ -49,7 +51,7 @@ const DELIMS = /<<<(?:END-)?ATRIUM-DATA-[^>\n]*>>>/g;
  * no leading `#` (cannot forge a heading), at most `max` characters.
  */
 export function sanitizeLine(s: string, max = 300): string {
-  let out = String(s).replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "");
+  let out = String(s).replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").replace(INVISIBLE_FORMAT, "");
   for (let prev = ""; prev !== out;) { prev = out; out = out.replace(DELIMS, "").replace(/<!--|-->/g, ""); }
   out = out.replace(/\s+/g, " ").trim().replace(/^#/, "\\#");
   return out.length > max ? `${out.slice(0, Math.max(0, max - 1)).trimEnd()}…` : out;
@@ -63,11 +65,15 @@ const TRIGGER_LABEL: Record<MemoryTrigger, string> = {
  * Render a full entry (heading, marker, body). Body is either the coordinator's fields or engine lines
  * (each a bullet). Every value is sanitised here; the entry is capped at `maxChars`.
  */
+export const SOURCE_LABEL = { agent: "agent summary", engine: "engine record" } as const;
+
 export function renderEntry(o: {
   id: string; date: Date; title: string; trigger: MemoryTrigger; taskId: string | null;
+  /** Provenance shown in the heading (R7): an agent-written summary or a deterministic engine record. */
+  source: "agent" | "engine";
   fields?: MemoryFields; lines?: string[]; maxChars?: number;
 }): string {
-  const head = `### ${o.date.toISOString().slice(0, 10)} · ${sanitizeLine(o.title, 120) || "(untitled)"} · ${TRIGGER_LABEL[o.trigger]}`;
+  const head = `### ${o.date.toISOString().slice(0, 10)} · ${sanitizeLine(o.title, 120) || "(untitled)"} · ${TRIGGER_LABEL[o.trigger]} · ${SOURCE_LABEL[o.source]}`;
   const marker = `${markerOf(o.id)}${o.taskId ? ` task:${o.taskId}` : ""} -->`;
   const body: string[] = [];
   if (o.fields) {
@@ -148,8 +154,28 @@ export function memoryTemplate(projectName: string): string {
 
 // ---------------------------------------------------------------- store
 
-export interface MemoryFile { exists: boolean; content: string; etag: string; sizeBytes: number; updatedAt: string | null }
+/** External = the file differs from (or exists without / was deleted despite) the last known content. */
+function isExternal(cur: { exists: boolean; etag: string }, known: string | null): boolean {
+  return cur.exists ? known === null || etagOf(known) !== cur.etag : known !== null;
+}
+function appendEntries(content: string, rows: { body_md: string }[]): string {
+  if (rows.length === 0) return content;
+  let out = LOG_HEADING.test(content) ? content : `${content.replace(/\s*$/, "")}\n\n## Log\n`;
+  for (const r of rows) out = `${out.replace(/\n*$/, "\n")}\n${r.body_md.trim()}\n`;
+  return out;
+}
+
+export interface MemoryFile {
+  exists: boolean; content: string; etag: string; sizeBytes: number; updatedAt: string | null;
+  /**
+   * R5: the file differs from the last content Atrium or the owner (through the API) wrote — it was
+   * changed outside Atrium (Obsidian, a script, code run by a project command). Until the owner
+   * acknowledges it, prompts use the last known content instead.
+   */
+  externallyModified: boolean;
+}
 export type WriteResult = { ok: true; etag: string; updatedAt: string | null; changed: boolean } | { ok: false; current: { content: string; etag: string } };
+export type AckResult = { ok: true; etag: string } | { ok: false; current: { content: string; etag: string } };
 
 export interface MemoryStoreOptions {
   repo: Repo;
@@ -186,6 +212,11 @@ export class MemoryStore {
   }
 
   read(projectId: string): MemoryFile {
+    const raw = this.readRaw(projectId);
+    return { ...raw, externallyModified: isExternal(raw, this.readKnown(projectId)) };
+  }
+
+  private readRaw(projectId: string): Omit<MemoryFile, "externallyModified"> {
     const { file } = this.paths(projectId);
     let content: string;
     let st: fs.Stats;
@@ -196,11 +227,46 @@ export class MemoryStore {
     return { exists: true, content, etag: etagOf(content), sizeBytes: bytes(content), updatedAt: st.mtime.toISOString() };
   }
 
+  /** Last content Atrium or the owner (API) wrote: `<dir>/.memory.known.md`; null when none. */
+  private readKnown(projectId: string): string | null {
+    try { return fs.readFileSync(this.knownPath(projectId), "utf8"); } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw e;
+    }
+  }
+  private knownPath(projectId: string): string { return path.join(this.paths(projectId).dir, ".memory.known.md"); }
+  private setKnown(projectId: string, content: string | null): void {
+    const file = this.knownPath(projectId);
+    if (content === null) { fs.rmSync(file, { force: true }); return; }
+    const { dir } = this.ensureDirs(projectId);
+    const tmp = path.join(dir, `.memory.known.tmp-${randomBytes(6).toString("hex")}`);
+    fs.writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
+    fs.renameSync(tmp, file);
+  }
+
+  /**
+   * R5: the owner accepts the file as it is now (`etag` = what they reviewed): it becomes the known
+   * content and enters prompts again. 409-style result when the file changed since.
+   */
+  acknowledge(projectId: string, etag: string): Promise<AckResult> {
+    return this.withLock(projectId, () => {
+      const cur = this.readRaw(projectId);
+      if (cur.etag !== etag) return { ok: false, current: { content: cur.content, etag: cur.etag } } as AckResult;
+      this.setKnown(projectId, cur.exists ? cur.content : null);
+      this.o.bus.append(null, "memory_external_acknowledged", { projectId, bytes: cur.sizeBytes });
+      return { ok: true, etag: cur.etag } as AckResult;
+    });
+  }
+
   /** Count of `### ` entries under `## Log`. */
   entryCount(content: string): number { return parseMemory(content).entries.length; }
 
+  /** Prompt text; an unacknowledged external change is left out (the last known content is used). */
   renderForPrompt(projectId: string): string | null {
-    return renderMemoryForPrompt(this.read(projectId).content);
+    const cur = this.readRaw(projectId);
+    const known = this.readKnown(projectId);
+    if (isExternal(cur, known)) return known === null ? null : renderMemoryForPrompt(known);
+    return renderMemoryForPrompt(cur.content);
   }
 
   /**
@@ -209,11 +275,13 @@ export class MemoryStore {
    */
   write(projectId: string, content: string, baseEtag: string): Promise<WriteResult> {
     return this.withLock(projectId, () => {
-      const cur = this.read(projectId);
-      if (cur.exists && cur.content === content) return { ok: true, etag: cur.etag, updatedAt: cur.updatedAt, changed: false } as WriteResult;
+      const cur = this.readRaw(projectId);
+      // The owner saved exactly this content: it is now known (also accepts an identical external edit).
+      if (cur.exists && cur.content === content) { this.setKnown(projectId, content); return { ok: true, etag: cur.etag, updatedAt: cur.updatedAt, changed: false } as WriteResult; }
       if (cur.etag !== baseEtag) return { ok: false, current: { content: cur.content, etag: cur.etag } } as WriteResult;
       if (cur.exists) this.backup(projectId, "owner");
       this.atomicWrite(projectId, content, cur.exists ? cur.etag : null);
+      this.setKnown(projectId, content);
       this.o.bus.append(null, "memory_edited", { projectId, bytes: bytes(content) });
       const after = this.read(projectId);
       return { ok: true, etag: after.etag, updatedAt: after.updatedAt, changed: true } as WriteResult;
@@ -243,14 +311,23 @@ export class MemoryStore {
     const project = repo.getProject(projectId);
     if (!project) return 0;
     for (let attempt = 0; attempt < MAX_EXTERNAL_EDIT_RETRIES; attempt++) {
-      const cur = this.read(projectId);
-      let content = cur.exists ? cur.content : memoryTemplate(project.name);
-      const toAdd = rows.filter((r) => !content.includes(markerOf(r.id)));
+      const cur = this.readRaw(projectId);
+      const known = this.readKnown(projectId);
+      const external = isExternal(cur, known);
+      const template = memoryTemplate(project.name);
+      const base = cur.exists ? cur.content : template;
+      const toAdd = rows.filter((r) => !base.includes(markerOf(r.id)));
+      const content = appendEntries(base, toAdd);
       if (toAdd.length > 0) {
-        if (!LOG_HEADING.test(content)) content = `${content.replace(/\s*$/, "")}\n\n## Log\n`;
-        for (const r of toAdd) content = `${content.replace(/\n*$/, "\n")}\n${r.body_md.trim()}\n`;
         if (cur.exists) this.backup(projectId, "engine");
         if (!this.atomicWrite(projectId, content, cur.exists ? cur.etag : null)) continue; // edited meanwhile: re-read
+      }
+      // R5: the known copy never absorbs an unacknowledged external change; it only gains Atrium's entries.
+      if (!external) { if (toAdd.length > 0 || known === null) this.setKnown(projectId, content); }
+      else {
+        const k = known ?? template;
+        const missing = rows.filter((r) => !k.includes(markerOf(r.id)));
+        if (missing.length > 0) this.setKnown(projectId, appendEntries(k, missing));
       }
       const at = this.now().toISOString();
       repo.db.transaction(() => {
@@ -268,15 +345,16 @@ export class MemoryStore {
    */
   seed(project: ProjectRow, lines: string[]): Promise<{ ok: true; etag: string } | { ok: false; error: string }> {
     return this.withLock(project.id, () => {
-      const cur = this.read(project.id);
+      const cur = this.readRaw(project.id);
       if (cur.exists && cur.content.trim()) return { ok: false as const, error: "memory already exists" };
       const { repo, bus } = this.o;
       const id = repo.newMemoryEntryId();
-      const body = renderEntry({ id, date: this.now(), title: project.name, trigger: "init", taskId: null, lines, maxChars: MAX_INIT_ENTRY_CHARS });
+      const body = renderEntry({ id, date: this.now(), title: project.name, trigger: "init", taskId: null, source: "engine", lines, maxChars: MAX_INIT_ENTRY_CHARS });
       repo.insertMemoryEntry({ id, projectId: project.id, taskId: null, jobId: null, trigger: "init", source: "engine", bodyMd: body, createdAt: this.now().toISOString() });
       if (cur.exists) this.backup(project.id, "init");
       const content = `${memoryTemplate(project.name)}\n${body}\n`;
       if (!this.atomicWrite(project.id, content, cur.exists ? cur.etag : null)) return { ok: false as const, error: "memory changed while it was initialized; reload" };
+      this.setKnown(project.id, content);
       repo.markMemoryEntryApplied(id, this.now().toISOString());
       bus.append(null, "memory_written", { projectId: project.id, entryId: id, trigger: "init", bytes: bytes(body) });
       return { ok: true as const, etag: etagOf(content) };
@@ -303,7 +381,7 @@ export class MemoryStore {
     try { fs.writeSync(fd, content); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     try {
       this.o.beforeRename?.(file);
-      const now = this.read(projectId);
+      const now = this.readRaw(projectId);
       const same = expectedEtag === null ? !now.exists : now.exists && now.etag === expectedEtag;
       if (!same) { fs.rmSync(tmp, { force: true }); return false; }
       fs.renameSync(tmp, file);
@@ -329,10 +407,18 @@ export class MemoryStore {
   }
 }
 
-/** Lines of the deterministic `init` entry (§8 POST …/memory/init). */
+/**
+ * Lines of the deterministic `init` entry (§8 POST …/memory/init). Security follow-up R2: only owner /
+ * engine data is persisted (project facts, Atrium task titles the owner wrote, stages, branches, PR urls)
+ * plus COUNTS of commits, issues and PRs — never third-party issue / PR titles or commit subjects, which
+ * would otherwise become a permanent injection channel. Live titles reach prompts through the fenced,
+ * untrusted GitHub section instead.
+ */
 export function initEntryLines(o: {
-  project: ProjectRow; defaultBranch: string; tasks: TaskRow[]; commits: string[];
-  github: { status: string; reason: string | null; issues: { number: number; title: string }[]; prs: { number: number; title: string }[] } | null;
+  project: ProjectRow; defaultBranch: string; tasks: TaskRow[];
+  /** Short hashes of recent commits on the default branch, newest first (subjects are not stored). */
+  commits: string[];
+  github: { status: string; reason: string | null; openIssueCount: number; openPrCount: number; countsCapped: boolean } | null;
 }): string[] {
   const L: string[] = [];
   L.push(`Project: ${o.project.name} · GitHub: ${o.project.github_repo ?? "none"} · default branch: ${o.defaultBranch}`);
@@ -340,15 +426,13 @@ export function initEntryLines(o: {
   for (const t of o.tasks.slice(-30)) {
     L.push(`  ${t.title} — ${t.stage}${t.branch ? ` · branch ${t.branch}` : ""}${t.pr_url ? ` · PR ${t.pr_url}` : ""} · updated ${t.updated_at.slice(0, 10)}`);
   }
-  L.push(`Recent commits on ${o.defaultBranch}:`);
-  for (const c of o.commits.slice(0, 15)) L.push(`  ${c.slice(0, 130)}`);
+  const latest = o.commits[0]?.match(/^[0-9a-f]{4,40}$/) ? ` (latest ${o.commits[0]})` : "";
+  L.push(`Recent commits on ${o.defaultBranch}: ${o.commits.length}${o.commits.length >= 15 ? "+" : ""}${latest}`);
   if (!o.github || o.github.status === "none") L.push("GitHub: no repository configured");
   else if (o.github.status === "unavailable") L.push(`GitHub unavailable: ${o.github.reason ?? "unknown"}`);
   else {
-    L.push(`Open PRs (${o.github.prs.length}):`);
-    for (const p of o.github.prs.slice(0, 15)) L.push(`  #${p.number} ${p.title}`);
-    L.push(`Open issues (${o.github.issues.length}):`);
-    for (const i of o.github.issues.slice(0, 20)) L.push(`  #${i.number} ${i.title}`);
+    const cap = o.github.countsCapped ? "+" : "";
+    L.push(`GitHub: ${o.github.openIssueCount}${cap} open issues, ${o.github.openPrCount}${cap} open PRs (titles: see the live GitHub context)`);
   }
   return L;
 }

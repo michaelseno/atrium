@@ -94,6 +94,8 @@ const DecisionsQuery = z.object({ status: z.enum(DECISION_STATUSES).optional() }
 const IdParams = z.object({ id: z.string().min(1).max(100) });
 /** PUT /api/projects/:id/memory (§8). Size and NUL are checked after the schema (413 / 400). */
 const MemoryPutBody = z.object({ content: z.string(), baseEtag: z.string().min(1).max(80) }).strict();
+/** POST /api/projects/:id/memory/ack (R5): the owner accepts the current file (the etag they reviewed). */
+const MemoryAckBody = z.object({ etag: z.string().min(1).max(80) }).strict();
 const BRANCH_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._\/-]*$/;
 
 class HttpError extends Error {
@@ -267,6 +269,7 @@ export function buildServer(o: ServerOptions): FastifyInstance {
     reply.header("cache-control", "no-store");
     return {
       exists: f.exists, content: f.content, etag: f.etag, sizeBytes: f.sizeBytes, updatedAt: f.updatedAt,
+      externallyModified: f.externallyModified,
       entryCount: memory.entryCount(f.content), pendingEntries: repo.listPendingMemoryEntries(p.id).length,
       path: memory.paths(p.id).file,
     };
@@ -283,6 +286,15 @@ export function buildServer(o: ServerOptions): FastifyInstance {
     return { etag: r.etag, updatedAt: r.updatedAt };
   });
 
+  app.post("/api/projects/:id/memory/ack", async (req, reply) => {
+    const p = requireProject(req.params);
+    const b = parse(MemoryAckBody, req.body, "body");
+    const r = await memory.acknowledge(p.id, b.etag);
+    if (!r.ok) return reply.code(409).send({ error: "memory changed", current: r.current });
+    req.log.info({ projectId: p.id }, "external memory change acknowledged");
+    return { etag: r.etag };
+  });
+
   app.post("/api/projects/:id/memory/init", async (req, reply) => {
     const row = requireProject(req.params);
     const cur = memory.read(row.id);
@@ -291,8 +303,9 @@ export function buildServer(o: ServerOptions): FastifyInstance {
     const branch = project.settings.defaultBranch;
     let commits: string[] = [];
     if (BRANCH_ARG_RE.test(branch)) {
-      const r = await git(project.path, ["log", "--format=%h %s", "-n", "15", branch, "--"]).catch(() => null);
-      if (r?.code === 0) commits = r.stdout.split("\n").filter(Boolean).map((l) => l.slice(0, 130));
+      // R2: hashes only; commit subjects are not persisted into memory.
+      const r = await git(project.path, ["log", "--format=%h", "-n", "15", branch, "--"]).catch(() => null);
+      if (r?.code === 0) commits = r.stdout.split("\n").map((l) => l.trim()).filter((l) => /^[0-9a-f]{4,40}$/.test(l));
     }
     const gh = await github.get(row).catch(() => null); // refreshes once when older than the TTL
     const lines = initEntryLines({ project: row, defaultBranch: branch, tasks: repo.listTasks({ projectId: row.id }), commits, github: gh });

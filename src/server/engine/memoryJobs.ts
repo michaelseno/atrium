@@ -37,7 +37,7 @@ export function enqueueMemoryJob(ctx: MemoryJobCtx, task: TaskRow, role: JobRow[
 export function insertEngineEntry(ctx: MemoryJobCtx, task: TaskRow, trigger: MilestoneTrigger, lines: string[], jobId: string | null = null): string {
   const id = ctx.repo.newMemoryEntryId();
   const at = ctx.now();
-  const body = renderEntry({ id, date: at, title: task.title, trigger, taskId: task.id, lines });
+  const body = renderEntry({ id, date: at, title: task.title, trigger, taskId: task.id, source: "engine", lines });
   ctx.repo.insertMemoryEntry({ id, projectId: task.project_id, taskId: task.id, jobId, trigger, source: "engine", bodyMd: body, createdAt: at.toISOString() });
   return id;
 }
@@ -47,7 +47,7 @@ export function insertAgentEntry(ctx: MemoryJobCtx, task: TaskRow, job: JobRow, 
   const id = ctx.repo.newMemoryEntryId();
   const at = ctx.now();
   const trigger = triggerOf(job);
-  const body = renderEntry({ id, date: at, title: task.title, trigger, taskId: task.id, fields });
+  const body = renderEntry({ id, date: at, title: task.title, trigger, taskId: task.id, source: "agent", fields });
   return ctx.repo.insertMemoryEntry({ id, projectId: task.project_id, taskId: task.id, jobId: job.id, trigger, source: "agent", bodyMd: body, createdAt: at.toISOString() });
 }
 

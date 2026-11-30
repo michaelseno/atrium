@@ -63,7 +63,7 @@ describe("project memory routes", () => {
     const r = await s.app.inject({ method: "GET", url: `/api/projects/${s.project.id}/memory`, headers: HOST });
     expect(r.statusCode).toBe(200);
     expect(r.headers["cache-control"]).toBe("no-store");
-    expect(body(r)).toEqual({ exists: false, content: "", etag: EMPTY_ETAG, sizeBytes: 0, updatedAt: null, entryCount: 0, pendingEntries: 0, path: s.memory.paths(s.project.id).file });
+    expect(body(r)).toEqual({ exists: false, content: "", etag: EMPTY_ETAG, sizeBytes: 0, updatedAt: null, externallyModified: false, entryCount: 0, pendingEntries: 0, path: s.memory.paths(s.project.id).file });
     expect(body(r).path).toBe(path.join(resolvePaths(s.dataDir).projects, s.project.id, "memory.md"));
     for (const id of ["nope", "..", "%2e%2e", "..%2F..%2Fetc"]) {
       expect((await s.app.inject({ method: "GET", url: `/api/projects/${id}/memory`, headers: HOST })).statusCode).toBe(404);
@@ -111,11 +111,38 @@ describe("project memory routes", () => {
     expect(body(r)).toEqual({ etag: g.etag });
     expect(g.entryCount).toBe(1);
     expect(g.content).toContain("Earlier task — refining");
-    expect(g.content).toMatch(/ - [0-9a-f]{7,} second commit/);
-    expect(g.content).toContain("\\#3 Bug");
+    // R2: counts only — no commit subjects, no third-party issue titles persisted
+    expect(g.content).toMatch(/- Recent commits on main: 2 \(latest [0-9a-f]{7,}\)/);
+    expect(g.content).toContain("- GitHub: 1 open issues, 0 open PRs");
+    expect(g.content).not.toContain("second commit");
+    expect(g.content).not.toContain("Bug");
+    expect(g.externallyModified).toBe(false);
     expect(s.ghCalls.filter((c) => c[1] === "list")).toHaveLength(2);
     expect((await s.app.inject({ method: "POST", url, headers: MUT })).statusCode).toBe(409);
     expect((await s.app.inject({ method: "POST", url: "/api/projects/nope/memory/init", headers: MUT })).statusCode).toBe(404);
+  });
+});
+
+describe("R5 external-change routes", () => {
+  it("GET flags an external edit; POST ack needs the token, refuses a stale etag (409) and clears the flag", async () => {
+    const s = setup();
+    const url = `/api/projects/${s.project.id}/memory`;
+    await s.app.inject({ method: "PUT", url, headers: MUT, payload: { content: "# Notes\n", baseEtag: EMPTY_ETAG } });
+    fs.appendFileSync(s.memory.paths(s.project.id).file, "planted\n");
+    const g = body(await s.app.inject({ method: "GET", url, headers: HOST }));
+    expect(g).toMatchObject({ externallyModified: true, content: "# Notes\nplanted\n" });
+    const ack = (payload: unknown, headers: Record<string, string> = MUT) => s.app.inject({ method: "POST", url: `${url}/ack`, headers, payload: payload as object });
+    expect((await ack({ etag: g.etag }, { ...HOST, origin: MUT.origin })).statusCode).toBe(403);
+    expect((await ack({})).statusCode).toBe(400);
+    expect((await ack({ etag: g.etag, x: 1 })).statusCode).toBe(400);
+    const stale = await ack({ etag: etagOf("# Notes\n") });
+    expect(stale.statusCode).toBe(409);
+    expect(body(stale)).toEqual({ error: "memory changed", current: { content: "# Notes\nplanted\n", etag: g.etag } });
+    const ok = await ack({ etag: g.etag });
+    expect(ok.statusCode).toBe(200);
+    expect(body(ok)).toEqual({ etag: g.etag });
+    expect(body(await s.app.inject({ method: "GET", url, headers: HOST })).externallyModified).toBe(false);
+    expect((await s.app.inject({ method: "POST", url: "/api/projects/nope/memory/ack", headers: MUT, payload: { etag: "x" } })).statusCode).toBe(404);
   });
 });
 

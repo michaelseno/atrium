@@ -1009,7 +1009,7 @@ describe("Engine: project memory", () => {
     await engine.runUntilIdle();
     expect(runner.calls.map((c) => `${c.role}/${c.mode}`).slice(1, 3)).toEqual(["coordinator/memory_update", "architect/work"]);
     const text = memText(dataDir, project.id);
-    expect(text).toMatch(/### \d{4}-\d\d-\d\d · Mem task · locked\n<!-- atrium:entry \S+ task:\S+ -->\n- \*\*Status:\*\* Spec locked/);
+    expect(text).toMatch(/### \d{4}-\d\d-\d\d · Mem task · locked · agent summary\n<!-- atrium:entry \S+ task:\S+ -->\n- \*\*Status:\*\* Spec locked/);
     expect(repo.listMemoryEntries(project.id)).toMatchObject([{ trigger: "locked", source: "agent", status: "applied", job_id: mj!.id }]);
     const ev = types(repo, task.id).map((e) => e.type);
     expect(ev).toContain("memory_entry_recorded");
