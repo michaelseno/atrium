@@ -18,6 +18,7 @@ import type { Runner } from "./runners/types";
 import { resolvePaths } from "./config";
 import { sweep } from "./attachments/store";
 import { MemoryStore } from "./context/memory";
+import { assertRuleSafeDataDir } from "./agents/loader";
 import { GitHubContext } from "./context/github";
 import { buildServer, listenConfig } from "./api/routes";
 import { devModeWarnings, resolveControlToken, resolveDevOrigins } from "./api/guard";
@@ -110,6 +111,7 @@ export async function startAtrium(env: Record<string, string | undefined>, o: { 
 
   // 2. lock
   const paths = resolvePaths(env.ATRIUM_DATA_DIR ?? "./data");
+  assertRuleSafeDataDir(paths.dataDir); // before the lock: nothing touched yet
   const release = acquireLock(paths.dataDir);
   let db: ReturnType<typeof openDb> | undefined;
   let app: FastifyInstance | undefined;

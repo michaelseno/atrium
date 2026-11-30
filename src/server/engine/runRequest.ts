@@ -125,7 +125,8 @@ export function buildRunRequest(repo: Repo, job: JobRow, def: AgentDef, dataDir?
     // I1: never the owner's checkout. Without a worktree a read-only role gets an empty directory.
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-empty-"));
   }
-  const tools = resolveTools(def, project.settings, { dataDir: resolvePaths(dataDir).dataDir });
+  // The run's own worktree stays writable; sibling worktrees and the data dir's own state are denied.
+  const tools = resolveTools(def, project.settings, { dataDir: resolvePaths(dataDir).dataDir, worktree: wt });
   return {
     system: prompt.system, user: prompt.user, cwd, allowedTools: tools.allowed, disallowedTools: tools.disallowed,
     timeoutMs: settings.guardrails.runTimeoutMin * 60_000, model: settings.modelFor(job.role),

@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadAgents, resolveTools, dataDirDenies } from "../../src/server/agents/loader";
+import { loadAgents, resolveTools, dataDirDenies, siblingWorktreeGlobs, assertRuleSafeDataDir } from "../../src/server/agents/loader";
+import { guardedCommit } from "../../src/server/git/worktree";
+import { execFileSync } from "node:child_process";
 import { buildPrompt, GITHUB_HEADING, MEMORY_HEADING, RESULT_CONTRACT } from "../../src/server/agents/prompt";
 import { parseResult } from "../../src/server/agents/result";
 import { summarizeSnapshot, type Snapshot } from "../../src/server/context/snapshot";
@@ -111,5 +113,56 @@ describe("pipeline memory block", () => {
     expect(() => parsePipeline({ ...raw, memory: { role: "coordinator", on: ["locked", "locked"] } })).toThrow();
     const { memory: _m, ...noMemory } = raw;
     expect(parsePipeline(noMemory).memory).toBeUndefined();
+  });
+});
+
+describe("data dir confinement: sibling worktrees, Read denies, symlinks (security follow-up R1/R6)", () => {
+  const mk = () => {
+    const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atrium-conf-")));
+    for (const p of ["worktrees/P/T", "worktrees/P/T2", "worktrees/P/T.broken-1", "worktrees/Q/T9", "worktrees/P/bad name", "projects/P", "projects/Q"]) fs.mkdirSync(path.join(d, p), { recursive: true });
+    return d;
+  };
+  it("own worktree writable; sibling tasks and other projects' worktrees denied; names unsafe for rules skipped", () => {
+    const d = mk();
+    try {
+      expect(siblingWorktreeGlobs(d, path.join(d, "worktrees/P/T")).sort()).toEqual(["worktrees/P/T.broken-1/**", "worktrees/P/T2/**", "worktrees/Q/**"]);
+      const dev = loadAgents(FIX).get("dev-backend")!;
+      const { disallowed } = resolveTools(dev, settings, { dataDir: d, worktree: path.join(d, "worktrees/P/T") });
+      expect(disallowed).toContain(`Write(/${d}/worktrees/P/T2/**)`);
+      expect(disallowed).toContain(`Edit(/${d}/worktrees/Q/**)`);
+      expect(disallowed.some((r) => r.includes("worktrees/P/T/") || r.endsWith("worktrees/P/T/**)"))).toBe(false);
+      expect(disallowed.some((r) => r.includes("bad name"))).toBe(false);
+      // no worktree (or one outside the data dir): every worktree under the data dir is denied
+      expect(siblingWorktreeGlobs(d, null)).toEqual(["worktrees/**"]);
+      expect(siblingWorktreeGlobs(d, "/elsewhere/wt")).toEqual(["worktrees/**"]);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+  it("Read denied for the DB, the isolated CLI config and every project's memory; attachments stay readable", () => {
+    const d = mk();
+    try {
+      const rules = dataDirDenies(d, { worktree: path.join(d, "worktrees/P/T") });
+      for (const p of ["projects/**", "claude-config/**", "atrium.db*"]) expect(rules).toContain(`Read(/${d}/${p})`);
+      expect(rules.some((r) => r.startsWith("Read(") && r.includes("attachments"))).toBe(false);
+      expect(rules.some((r) => r.startsWith("Read(") && r.includes("worktrees"))).toBe(false);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+  it("data dirs with spaces or commas are refused (rules are passed comma-joined)", () => {
+    expect(() => assertRuleSafeDataDir("/a b/data")).toThrow(/must not contain spaces or commas/);
+    expect(() => assertRuleSafeDataDir("/a,b")).toThrow();
+    expect(() => assertRuleSafeDataDir("/Users/me/atrium/data")).not.toThrow();
+  });
+  it("the commit guard blocks an agent-added symlink into the data dir (project memory)", async () => {
+    const d = mk();
+    try {
+      const wt = path.join(d, "worktrees/P/T");
+      const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: wt, stdio: "pipe" });
+      g("init", "-q", "-b", "main"); g("commit", "-q", "--allow-empty", "-m", "init");
+      fs.writeFileSync(path.join(d, "projects/P/memory.md"), "m\n");
+      fs.symlinkSync("../../../projects/P/memory.md", path.join(wt, "notes.md"));
+      fs.symlinkSync("../../../projects/P", path.join(wt, "memdir"));
+      const r = await guardedCommit(wt, settings, "x");
+      expect(r).toEqual({ committed: false, blocked: ["memdir", "notes.md"] });
+      expect(fs.existsSync(path.join(wt, "notes.md"))).toBe(false);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
   });
 });
