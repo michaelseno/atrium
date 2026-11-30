@@ -128,6 +128,59 @@ describe("Memory panel", () => {
   });
 });
 
+describe("External modification banner", () => {
+  it("is absent normally; present with warning text, current content and a keyboard-operable button when flagged", async () => {
+    const v = renderApp("/projects");
+    await screen.findByText("fact");
+    expect(screen.queryByText(/changed outside Atrium/)).toBeNull();
+    v.unmount();
+    vi.mocked(api.getProjectMemory).mockResolvedValue(memory({ externallyModified: true, content: "- edited elsewhere" }));
+    renderApp("/projects");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/memory\.md was changed outside Atrium\. Agents keep using the last version you approved until you review it\./);
+    expect(screen.getByText("edited elsewhere")).toBeTruthy();
+    const b = screen.getByRole("button", { name: "I've reviewed it — use this version" });
+    b.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(api.acknowledgeProjectMemory).toHaveBeenCalledWith("p1", "e1");
+  });
+
+  it("ack success reloads, hides the banner and announces", async () => {
+    vi.mocked(api.getProjectMemory).mockResolvedValueOnce(memory({ externallyModified: true }));
+    vi.mocked(api.acknowledgeProjectMemory).mockResolvedValue({ etag: "e1" });
+    renderApp("/projects");
+    await userEvent.click(await screen.findByRole("button", { name: /I've reviewed it/ }));
+    expect(await screen.findByText("Memory reviewed. Agents now use this version.")).toBeTruthy();
+    expect(screen.queryByText(/changed outside Atrium/)).toBeNull();
+  });
+
+  it("ack 409 shows the newer content, keeps the banner and asks again with the new etag", async () => {
+    vi.mocked(api.getProjectMemory).mockResolvedValue(memory({ externallyModified: true }));
+    vi.mocked(api.acknowledgeProjectMemory).mockRejectedValueOnce(conflict("- newer text", "e5")).mockResolvedValue({ etag: "e5" });
+    renderApp("/projects");
+    await userEvent.click(await screen.findByRole("button", { name: /I've reviewed it/ }));
+    expect(await screen.findByText(/changed again while you were reviewing/)).toBeTruthy();
+    expect(screen.getByText("newer text")).toBeTruthy();
+    expect(screen.getByText(/changed outside Atrium/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: /I've reviewed it/ }));
+    expect(api.acknowledgeProjectMemory).toHaveBeenLastCalledWith("p1", "e5");
+  });
+
+  it("generic ack failure shows an error and keeps the banner", async () => {
+    vi.mocked(api.getProjectMemory).mockResolvedValue(memory({ externallyModified: true }));
+    vi.mocked(api.acknowledgeProjectMemory).mockRejectedValue(new Error("x"));
+    renderApp("/projects");
+    await userEvent.click(await screen.findByRole("button", { name: /I've reviewed it/ }));
+    expect(await screen.findByText("Couldn't confirm the review. Try again.")).toBeTruthy();
+  });
+
+  it("entry headings with source suffixes render as headings", async () => {
+    vi.mocked(api.getProjectMemory).mockResolvedValue(memory({ content: "## Log\n\n### 2026-11-28 · Dark mode · agent summary\n- did it\n### 2026-11-29 · X · engine record" }));
+    renderApp("/projects");
+    expect(await screen.findByRole("heading", { name: /Dark mode · agent summary/ })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: /X · engine record/ })).toBeTruthy();
+  });
+});
+
 describe("GitHub status line", () => {
   it("ok: counts and updated time", async () => {
     vi.mocked(api.getGitHubContext).mockResolvedValue(ghCtx());

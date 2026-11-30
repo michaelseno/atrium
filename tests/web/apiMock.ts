@@ -8,6 +8,6 @@ export function apiMock<T extends object>(orig: T): T {
     sendMessage: vi.fn(), lockTask: vi.fn(), cancelTask: vi.fn(), listOpenDecisions: vi.fn(), listRunners: vi.fn(),
     getActivity: vi.fn(), approve: vi.fn(), sendBack: vi.fn(), answerDecision: vi.fn(), getRun: vi.fn(),
     uploadAttachment: vi.fn(), deleteAttachment: vi.fn(),
-    getProjectMemory: vi.fn(), saveProjectMemory: vi.fn(), initProjectMemory: vi.fn(), getGitHubContext: vi.fn(), refreshGitHubContext: vi.fn(),
+    getProjectMemory: vi.fn(), saveProjectMemory: vi.fn(), initProjectMemory: vi.fn(), getGitHubContext: vi.fn(), refreshGitHubContext: vi.fn(), acknowledgeProjectMemory: vi.fn(),
   };
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, MAX_MEMORY_BYTES, getProjectMemory, initProjectMemory, memoryConflictOf, saveProjectMemory } from "../api";
+import { ApiError, MAX_MEMORY_BYTES, acknowledgeProjectMemory, getProjectMemory, initProjectMemory, memoryConflictOf, saveProjectMemory } from "../api";
 import type { ProjectMemory } from "../api";
 import { agoText, formatFull } from "../format";
 import { Markdown } from "./Markdown";
@@ -74,6 +74,22 @@ export function ProjectMemoryPanel({ projectId, projectName }: { projectId: stri
     } finally { setBusy(false); }
   };
 
+  const acknowledge = async () => {
+    if (!mem) return;
+    setBusy(true); setError(""); setStatus("");
+    try {
+      await acknowledgeProjectMemory(projectId, mem.etag);
+      await load();
+      setStatus("Memory reviewed. Agents now use this version.");
+    } catch (e) {
+      const c = memoryConflictOf(e);
+      if (c) {
+        setMem((m) => (m ? { ...m, content: c.content, etag: c.etag, externallyModified: true } : m));
+        setError("memory.md changed again while you were reviewing. The newer version is shown below. Review it, then confirm again.");
+      } else setError("Couldn't confirm the review. Try again.");
+    } finally { setBusy(false); }
+  };
+
   const hid = `mem-h-${projectId}`;
   const empty = !!mem && (!mem.exists || !mem.content.trim());
   const tooBig = !!mem && mem.sizeBytes > MAX_MEMORY_BYTES;
@@ -96,6 +112,16 @@ export function ProjectMemoryPanel({ projectId, projectName }: { projectId: stri
               {" · "}{mem.entryCount} {mem.entryCount === 1 ? "entry" : "entries"} · {kib(mem.sizeBytes)}
               {mem.pendingEntries > 0 && ` · ${mem.pendingEntries} waiting to be written`}
             </p>
+          )}
+          {mem.externallyModified && mode === "view" && (
+            <div className="notice notice-waiting mem-external" role="alert">
+              <p className="notice-text" style={{ margin: 0 }}>
+                <strong>memory.md was changed outside Atrium.</strong> Agents keep using the last version you approved until you review it. The current content is shown below.
+              </p>
+              <button type="button" className="btn btn-primary gh-touch" onClick={() => void acknowledge()} disabled={busy} aria-busy={busy}>
+                {busy ? "Confirming…" : "I've reviewed it — use this version"}
+              </button>
+            </div>
           )}
           {tooBig && mode === "view" && <p className="notice notice-waiting small">This memory is over the {kib(MAX_MEMORY_BYTES)} save limit. Edit it to remove older entries before saving.</p>}
 
