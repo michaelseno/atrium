@@ -430,3 +430,20 @@ textarea { resize: vertical; line-height: 1.5; }
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
 @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+
+/* Project memory + GitHub status (Projects page) */
+.gh-status, .mem { display: flex; flex-direction: column; gap: var(--s-2); min-width: 0; }
+.gh-touch { min-height: 44px; }
+.gh-note { min-height: 0; margin: 0; }
+.gh-note:empty { display: none; }
+.gh-stale { background: var(--waiting-bg); color: var(--waiting-ink); border: 1px solid var(--waiting-solid); }
+.gh-list { border: 1px solid var(--border); border-radius: var(--r-lg); padding: 8px 14px; background: var(--surface-2); }
+.gh-list ul { margin: 4px 0; padding-left: 20px; }
+.gh-list a, .gh-list li { overflow-wrap: anywhere; }
+.gh-h, .mem-h { font: 600 14px/1.4 var(--font); margin: 8px 0 2px; }
+.mem { border-top: 1px solid var(--border); padding-top: var(--s-3); }
+.mem-h { margin: 0; }
+.mem-view { max-height: 360px; overflow: auto; border: 1px solid var(--border); border-radius: var(--r-lg); padding: 4px 14px; background: var(--surface-2); }
+.mem-ta { font-family: var(--mono, ui-monospace, monospace); font-size: 14px; }
+.mem-theirs { max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); }
+.mem-conflict { display: block; }

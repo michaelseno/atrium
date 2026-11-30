@@ -1,5 +1,7 @@
 import { Link } from "react-router-dom";
 import type { Project } from "../api";
+import { GitHubStatusLine } from "../components/GitHubStatusLine";
+import { ProjectMemoryPanel } from "../components/ProjectMemoryPanel";
 import { ConnectProjectCard, RegisterHelp } from "../components/ConnectProjectCard";
 import { PageState, Skeleton } from "../components/PageState";
 import { PageTitle } from "../components/PageTitle";
@@ -41,6 +43,8 @@ export function Projects() {
                         {s.test && <><dt>Test command</dt><dd><code>{s.test}</code></dd></>}
                         {s.branch && <><dt>Default branch</dt><dd><code>{s.branch}</code></dd></>}
                       </dl>
+                      <GitHubStatusLine projectId={p.id} />
+                      <ProjectMemoryPanel projectId={p.id} projectName={p.name} />
                       <div className="spread">
                         <span className="small muted">{activeCount} active {activeCount === 1 ? "task" : "tasks"}</span>
                         <Link className="btn btn-primary" to={`/?project=${encodeURIComponent(p.id)}&focus=idea`}>Start an idea here →</Link>
