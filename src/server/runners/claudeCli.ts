@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { detectLimit } from "./limits";
 import { buildChildEnv } from "./env";
-import type { RunOutcome, RunRequest, Runner } from "./types";
+import type { ModelTokens, RunOutcome, RunRequest, Runner } from "./types";
 
 export interface ClaudeCliOptions {
   bin?: string;
@@ -35,6 +35,54 @@ export const AGENT_SETTING_SOURCES = "";
 /** Atrium-owned settings for every agent run: hooks off; no env, no permissions.allow, nothing else. */
 export const AGENT_SETTINGS = JSON.stringify({ disableAllHooks: true });
 
+/** A token counter as reported: finite and >= 0, floored; anything else (missing, negative, NaN, string, bool) is 0. */
+function counter(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), Number.MAX_SAFE_INTEGER) : 0;
+}
+const hasTokens = (r: ModelTokens) => r.input + r.output + r.cacheRead + r.cacheCreation > 0;
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Per-model token usage of one `claude -p --output-format json` result (design 2026-12-01 §3).
+ * `modelUsage` is keyed by model id with camelCase counters; models whose four counters are all 0 are
+ * skipped (as in the 008 backfill). When no model row has tokens but the aggregate snake_case `usage`
+ * does, one row is attributed to `fallbackModel` (the requested model), else `'unknown'`.
+ */
+export function parseModelUsage(parsed: unknown, fallbackModel?: string): ModelTokens[] {
+  if (!isObject(parsed)) return [];
+  const rows: ModelTokens[] = [];
+  if (isObject(parsed.modelUsage)) {
+    for (const [model, v] of Object.entries(parsed.modelUsage)) {
+      if (!isObject(v)) continue;
+      const row: ModelTokens = {
+        model: model === "" ? "unknown" : model,
+        input: counter(v.inputTokens), output: counter(v.outputTokens),
+        cacheRead: counter(v.cacheReadInputTokens), cacheCreation: counter(v.cacheCreationInputTokens),
+      };
+      if (hasTokens(row)) rows.push(row);
+    }
+  }
+  if (rows.length === 0 && isObject(parsed.usage)) {
+    const u = parsed.usage;
+    const row: ModelTokens = {
+      model: fallbackModel || "unknown",
+      input: counter(u.input_tokens), output: counter(u.output_tokens),
+      cacheRead: counter(u.cache_read_input_tokens), cacheCreation: counter(u.cache_creation_input_tokens),
+    };
+    if (hasTokens(row)) rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * The run's primary model (`runs.model_observed`): most output tokens; ties -> most input + cache tokens;
+ * ties -> lexicographically first id. Mirrors the ORDER BY of the 008 backfill. Empty -> undefined.
+ */
+export function pickPrimaryModel(rows: readonly ModelTokens[]): string | undefined {
+  const rest = (r: ModelTokens) => r.input + r.cacheRead + r.cacheCreation;
+  return [...rows].sort((a, b) =>
+    b.output - a.output || rest(b) - rest(a) || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))[0]?.model;
+}
 
 /**
  * Runs `claude -p`. Never uses --bare and never forwards ANTHROPIC_API_KEY,
@@ -167,6 +215,9 @@ export class ClaudeCliRunner implements Runner {
           parsed = null;
         }
         const text = typeof parsed?.result === "string" ? parsed.result : "";
+        // Tokens were spent whenever the CLI reported them, even on an error result (owner decision, §addendum 5).
+        const modelUsage = parseModelUsage(parsed, req.model);
+        const withUsage = modelUsage.length ? { modelUsage } : {};
 
         const failed = code !== 0 || parsed?.is_error === true;
         if (failed) {
@@ -175,16 +226,18 @@ export class ClaudeCliRunner implements Runner {
           return finish({
             kind: "error",
             message: code !== 0 ? `exit code ${code}` : text || "claude reported an error",
-            raw,
+            raw, ...withUsage,
           });
         }
         if (!parsed || typeof parsed.result !== "string") {
-          return finish({ kind: "error", message: "unparseable claude output", raw });
+          return finish({ kind: "error", message: "unparseable claude output", raw, ...withUsage });
         }
         const usage = parsed.usage && typeof parsed.usage === "object" ? parsed.usage : undefined;
+        // Primary model among the reported ones; when none reported tokens, the first reported id (as before).
         const mu = (parsed as { modelUsage?: unknown }).modelUsage;
-        const modelObserved = mu && typeof mu === "object" ? Object.keys(mu)[0] : undefined;
-        finish({ kind: "ok", text, raw, ...(usage ? { usage } : {}), ...(modelObserved ? { modelObserved } : {}), durationMs });
+        const reported = isObject(mu) ? Object.keys(mu) : [];
+        const modelObserved = pickPrimaryModel(modelUsage.filter((r) => reported.includes(r.model))) ?? reported[0];
+        finish({ kind: "ok", text, raw, ...(usage ? { usage } : {}), ...(modelObserved ? { modelObserved } : {}), ...withUsage, durationMs });
       });
 
       child.stdin.end(req.user);

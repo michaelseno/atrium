@@ -12,10 +12,20 @@ export interface RunRequest {
   signal?: AbortSignal;
 }
 
+/** Tokens one model consumed in one run (provider-neutral; counters are non-negative integers). */
+export interface ModelTokens {
+  model: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheCreation: number;
+}
+
 export type RunOutcome =
-  | { kind: "ok"; text: string; raw: string; usage?: object; durationMs: number; modelObserved?: string }
+  | { kind: "ok"; text: string; raw: string; usage?: object; durationMs: number; modelObserved?: string; modelUsage?: ModelTokens[] }
   | { kind: "limit"; resetAt: Date | null; raw: string }
-  | { kind: "error"; message: string; raw: string };
+  /** `modelUsage` is set when the CLI still reported parseable usage (e.g. `is_error: true`): tokens were spent. */
+  | { kind: "error"; message: string; raw: string; modelUsage?: ModelTokens[] };
 
 export interface Runner {
   id: "claude-cli";

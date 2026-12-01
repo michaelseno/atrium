@@ -19,6 +19,25 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 
+// Token usage in the real CLI shape (verified against real runs, design 2026-12-01 R1): `usage` is the
+// snake_case aggregate; `modelUsage` is keyed by model id with camelCase counters (cost fields are ignored).
+const modelEntry = (model, inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens) => ({
+  inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, webSearchRequests: 0, costUSD: 0.0123,
+  contextWindow: 200000, maxOutputTokens: 32000, thinkingTokens: 2, canonicalModel: model, provider: "firstParty", costBasis: "list",
+});
+const usageOf = (input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens) => ({
+  input_tokens, cache_creation_input_tokens, cache_read_input_tokens, output_tokens,
+  output_tokens_details: { thinking_tokens: 2 }, server_tool_use: { web_search_requests: 0, web_fetch_requests: 0 },
+  service_tier: "standard", cache_creation: { ephemeral_1h_input_tokens: cache_creation_input_tokens, ephemeral_5m_input_tokens: 0 },
+});
+export const FAKE_USAGE = usageOf(10, 5, 1200, 300);
+export const FAKE_MODEL_USAGE = { "claude-fake-model": modelEntry("claude-fake-model", 10, 5, 1200, 300) };
+export const MULTI_USAGE = usageOf(17, 905, 3400, 500);
+export const MULTI_MODEL_USAGE = {
+  "claude-fake-small": modelEntry("claude-fake-small", 7, 5, 400, 0),
+  "claude-fake-large": modelEntry("claude-fake-large", 10, 900, 3000, 500),
+};
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function runScript(scriptFile, stdin) {
@@ -51,7 +70,7 @@ export async function runScript(scriptFile, stdin) {
     out({
       type: "result", is_error: false,
       result: `scripted ${role}/${mode}\n\n\`\`\`atrium-result\n${JSON.stringify(block)}\n\`\`\``,
-      usage: { input_tokens: 10, output_tokens: 5 }, modelUsage: { "claude-fake-model": {} },
+      usage: FAKE_USAGE, modelUsage: FAKE_MODEL_USAGE,
     });
   };
 

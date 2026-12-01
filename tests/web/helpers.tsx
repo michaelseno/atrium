@@ -4,6 +4,7 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import * as api from "../../src/web/api";
 import type { AgentActivity, Decision, Message, Project, Task, TaskDetail, TaskEvent, TimelineItem } from "../../src/web/api";
 import { App } from "../../src/web/App";
+import { lastDays } from "../../src/web/format";
 
 export const SHA = "0123456789abcdef0123456789abcdef01234567";
 
@@ -86,7 +87,25 @@ export function defaults(): void {
   vi.mocked(api.getTask).mockResolvedValue(detail());
   vi.mocked(api.getProjectMemory).mockResolvedValue(memory());
   vi.mocked(api.getGitHubContext).mockResolvedValue(ghCtx({ status: "none" }));
+  vi.mocked(api.getUsageSummary).mockImplementation(async (days = 7) => usageSummary({ days }));
+  vi.mocked(api.getUsageTrend).mockImplementation(async (days = 7, groupBy = "model") => usageTrend({ days, groupBy }));
+  vi.mocked(api.getTaskUsage).mockResolvedValue(taskUsage());
 }
+
+export const tokens = (o: Partial<api.TokenCounts> = {}): api.TokenCounts => ({ input: 0, output: 0, cacheRead: 0, cacheCreation: 0, ...o });
+const withRuns = (o: Partial<api.TokenCountsWithRuns> = {}): api.TokenCountsWithRuns => ({ ...tokens(o), runs: o.runs ?? 0 });
+/** Empty usage (no runs recorded): every week zero-filled. */
+export const usageSummary = (o: Partial<api.UsageSummary> = {}): api.UsageSummary => ({
+  days: 7, window: withRuns(), allTime: withRuns(), byRole: [],
+  byWeek: ["2026-10-12", "2026-10-19", "2026-10-26", "2026-11-02", "2026-11-09", "2026-11-16", "2026-11-23", "2026-11-30"].map((weekStart) => ({ weekStart, ...withRuns() })),
+  ...o,
+});
+/** Zero-filled trend ending at today's local date. */
+export const usageTrend = (o: Partial<api.UsageTrend> = {}): api.UsageTrend => {
+  const days = o.days ?? 7;
+  return { days, groupBy: "model", keys: [], series: lastDays(days, new Date()).map((day) => ({ day, values: {} })), ...o };
+};
+export const taskUsage = (o: Partial<api.TaskUsage> = {}): api.TaskUsage => ({ taskId: "t1", total: tokens(), runs: [], ...o });
 
 export const memory = (o: Partial<api.ProjectMemory> = {}): api.ProjectMemory => ({
   exists: true, content: "# Project memory\n\n- first **fact**", etag: "e1", sizeBytes: 40, updatedAt: "2026-11-28T10:00:00Z",

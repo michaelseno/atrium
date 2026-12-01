@@ -9,5 +9,6 @@ export function apiMock<T extends object>(orig: T): T {
     getActivity: vi.fn(), approve: vi.fn(), sendBack: vi.fn(), answerDecision: vi.fn(), getRun: vi.fn(),
     uploadAttachment: vi.fn(), deleteAttachment: vi.fn(),
     getProjectMemory: vi.fn(), saveProjectMemory: vi.fn(), initProjectMemory: vi.fn(), getGitHubContext: vi.fn(), refreshGitHubContext: vi.fn(), acknowledgeProjectMemory: vi.fn(),
+    getUsageSummary: vi.fn(), getUsageTrend: vi.fn(), getTaskUsage: vi.fn(),
   };
 }

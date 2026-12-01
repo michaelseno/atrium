@@ -155,6 +155,46 @@ export const answerDecision = (id: string, answer: string) =>
   request<{ ok: true }>("POST", `/api/decisions/${enc(id)}/answer`, { answer });
 export const getRun = (id: string) => request<{ run: Run }>("GET", `/api/runs/${enc(id)}`).then((r) => r.run);
 
+// ---------------------------------------------------------------- token accounting
+// (design 2026-12-01-token-accounting-design.md §8). Tokens only: no cost, no share of limit.
+
+/** Non-negative integer token counters. Display total = sum of all four. */
+export interface TokenCounts { input: number; output: number; cacheRead: number; cacheCreation: number }
+export interface TokenCountsWithRuns extends TokenCounts { runs: number }
+export type UsageDays = 7 | 30;
+export type UsageGroupBy = "model" | "role";
+export interface UsageSummary {
+  days: UsageDays;
+  window: TokenCountsWithRuns;
+  allTime: TokenCountsWithRuns;
+  /** Window only; roles with usage; total desc. */
+  byRole: (TokenCountsWithRuns & { role: string })[];
+  /** Last 8 calendar weeks (Monday start, local `YYYY-MM-DD`), oldest first, zero-filled. */
+  byWeek: (TokenCountsWithRuns & { weekStart: string })[];
+}
+export interface UsageTrend {
+  days: UsageDays;
+  groupBy: UsageGroupBy;
+  /** Window total desc, at most 8 plus "other". */
+  keys: string[];
+  /** Exactly `days` local dates ending today, oldest first, zero-filled. */
+  series: { day: string; values: Record<string, TokenCounts> }[];
+}
+export interface ModelTokenCounts extends TokenCounts { model: string }
+export interface RunUsage {
+  runId: string; role: string; mode: string; startedAt: string; status: string;
+  /** Empty when the run recorded no usage ("no data"). */
+  models: ModelTokenCounts[];
+  total: TokenCounts;
+}
+export interface TaskUsage { taskId: string; total: TokenCounts; runs: RunUsage[] }
+
+export const getUsageSummary = (days: UsageDays = 7) => request<UsageSummary>("GET", `/api/usage/summary?days=${days}`);
+export const getUsageTrend = (days: UsageDays = 7, groupBy: UsageGroupBy = "model") =>
+  request<UsageTrend>("GET", `/api/usage/trend?days=${days}&groupBy=${groupBy}`);
+/** 404 when the task does not exist. */
+export const getTaskUsage = (id: string) => request<TaskUsage>("GET", `/api/tasks/${enc(id)}/usage`);
+
 // ---------------------------------------------------------------- project memory + GitHub context
 // (design 2026-11-29-project-memory-and-github-context-design.md §8)
 

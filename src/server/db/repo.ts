@@ -1,9 +1,41 @@
 import { monotonicFactory } from "ulid";
 import type { Db } from "./connection";
+import type { ModelTokens } from "../runners/types";
 import type {
   AttachmentRow, DecisionCard, GithubContextRow, MemoryEntryRow, MemoryTrigger, DecisionRow, EventRow, JobMode, JobRow, JobSpec, JobStatus, MessageRow, PendingEffectRow, ProjectRow, ProjectSettings,
   Role, RunnerStateRow, RunRow, SnapshotRow, SubtaskRow, SubtaskSpec, SubtaskStage, TaskRow, TaskStage,
 } from "../domain/types";
+
+/** Filter of token-usage reads. `from` inclusive, `to` exclusive, both UTC ISO (compared against run_usage.occurred_at). */
+export interface UsageFilter { from?: string; to?: string; taskId?: string; role?: string }
+/** Summed counters of run_usage rows; `runs` = distinct runs. */
+export interface UsageSums { input: number; output: number; cacheRead: number; cacheCreation: number; runs: number }
+/** One run_usage row, camelCase. */
+export interface UsageRow { runId: string; model: string; provider: string; occurredAt: string; taskId: string | null; role: string;
+  input: number; output: number; cacheRead: number; cacheCreation: number }
+/** A run of a task with its job's role/mode (token view of TaskDetail). */
+export interface TaskRunRow { runId: string; jobId: string; role: string; mode: string; startedAt: string; status: string }
+
+const SUMS = `COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(output_tokens),0) AS output,
+  COALESCE(SUM(cache_read_tokens),0) AS cacheRead, COALESCE(SUM(cache_creation_tokens),0) AS cacheCreation, COUNT(DISTINCT run_id) AS runs`;
+const usageCols = (t = "") => `${t}run_id AS runId, ${t}model AS model, ${t}provider AS provider, ${t}occurred_at AS occurredAt,
+  ${t}task_id AS taskId, ${t}role AS role, ${t}input_tokens AS input, ${t}output_tokens AS output,
+  ${t}cache_read_tokens AS cacheRead, ${t}cache_creation_tokens AS cacheCreation`;
+const USAGE_COLS = usageCols();
+/** WHERE clause from fixed fragments only (values are bound), so the time / task indexes stay usable. */
+function usageWhere(f: UsageFilter): { sql: string; params: Record<string, string> } {
+  const parts: string[] = [];
+  const params: Record<string, string> = {};
+  if (f.from !== undefined) { parts.push("occurred_at >= @from"); params.from = f.from; }
+  if (f.to !== undefined) { parts.push("occurred_at < @to"); params.to = f.to; }
+  if (f.taskId !== undefined) { parts.push("task_id = @taskId"); params.taskId = f.taskId; }
+  if (f.role !== undefined) { parts.push("role = @role"); params.role = f.role; }
+  return { sql: parts.length ? `WHERE ${parts.join(" AND ")}` : "", params };
+}
+/** Provider of a runner id (run_usage.provider): `claude-cli` -> `claude`; unknown runners keep their id. */
+export function providerOfRunner(runner: string): string {
+  return runner === "claude-cli" ? "claude" : runner;
+}
 
 // Monotonic so ids sort in insertion order even within the same millisecond.
 const ulid = monotonicFactory();
@@ -146,6 +178,63 @@ export class Repo {
     this.update("runs", id, { status: "status", endedAt: "ended_at", exitCode: "exit_code", rawOutput: "raw_output", result: "result_json", usage: "usage_json",
       modelObserved: "model_observed", cliVersion: "cli_version" },
       { ...p, result: p.result === undefined ? undefined : json(p.result), usage: p.usage === undefined ? undefined : json(p.usage) });
+  }
+
+  // run_usage (token accounting, design 2026-12-01 §7)
+  /**
+   * Replace the run's token rows (idempotent). task_id / role / occurred_at (= ended_at, else started_at)
+   * are copied from the run and its job; task_id stays NULL for a job without task. Unknown run: no-op.
+   * Runs in a savepoint when called inside the caller's transaction (the scheduler isolates failures).
+   */
+  replaceRunUsage(runId: string, rows: readonly ModelTokens[]): void {
+    this.db.transaction(() => {
+      const r = this.db.prepare(`SELECT r.runner, COALESCE(r.ended_at, r.started_at) AS occurred_at, j.task_id, j.role
+        FROM runs r JOIN jobs j ON j.id = r.job_id WHERE r.id = ?`).get(runId) as
+        { runner: string; occurred_at: string; task_id: string | null; role: string } | undefined;
+      if (!r) return;
+      this.db.prepare("DELETE FROM run_usage WHERE run_id = ?").run(runId);
+      const merged = new Map<string, ModelTokens>();
+      for (const x of rows) {
+        const m = merged.get(x.model);
+        merged.set(x.model, m ? { model: x.model, input: m.input + x.input, output: m.output + x.output,
+          cacheRead: m.cacheRead + x.cacheRead, cacheCreation: m.cacheCreation + x.cacheCreation } : { ...x });
+      }
+      const ins = this.db.prepare(`INSERT INTO run_usage(run_id,model,provider,occurred_at,task_id,role,
+        input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens) VALUES (?,?,?,?,?,?,?,?,?,?)`);
+      for (const m of merged.values()) {
+        ins.run(runId, m.model, providerOfRunner(r.runner), r.occurred_at, r.task_id, r.role, m.input, m.output, m.cacheRead, m.cacheCreation);
+      }
+    })();
+  }
+  /** Token rows of one run, primary model first (same order as pickPrimaryModel). */
+  listRunUsage(runId: string): UsageRow[] {
+    return this.db.prepare(`SELECT ${USAGE_COLS} FROM run_usage WHERE run_id = ?
+      ORDER BY output_tokens DESC, input_tokens + cache_read_tokens + cache_creation_tokens DESC, model`).all(runId) as UsageRow[];
+  }
+  /** Token rows matching the filter, oldest first (bucketing happens in TS, in local time). */
+  usageRows(f: UsageFilter = {}): UsageRow[] {
+    const w = usageWhere(f);
+    return this.db.prepare(`SELECT ${USAGE_COLS} FROM run_usage ${w.sql} ORDER BY occurred_at, run_id, model`).all(w.params) as UsageRow[];
+  }
+  usageTotals(f: UsageFilter = {}): UsageSums {
+    const w = usageWhere(f);
+    return this.db.prepare(`SELECT ${SUMS} FROM run_usage ${w.sql}`).get(w.params) as UsageSums;
+  }
+  /** Sums per role (roles with usage only). */
+  usageByRole(f: UsageFilter = {}): (UsageSums & { role: string })[] {
+    const w = usageWhere(f);
+    return this.db.prepare(`SELECT role, ${SUMS} FROM run_usage ${w.sql} GROUP BY role`).all(w.params) as (UsageSums & { role: string })[];
+  }
+  /** All runs of a task's jobs with role/mode, by start time. */
+  listTaskRuns(taskId: string): TaskRunRow[] {
+    return this.db.prepare(`SELECT r.id AS runId, r.job_id AS jobId, j.role, j.mode, r.started_at AS startedAt, r.status
+      FROM runs r JOIN jobs j ON j.id = r.job_id WHERE j.task_id = ? ORDER BY r.started_at, r.id`).all(taskId) as TaskRunRow[];
+  }
+  /** Token rows of all runs of a task's jobs (joined through jobs, so it does not rely on the denormalised task_id). */
+  usageRowsForTaskRuns(taskId: string): UsageRow[] {
+    return this.db.prepare(`SELECT ${usageCols("u.")}
+      FROM run_usage u JOIN runs r ON r.id = u.run_id JOIN jobs j ON j.id = r.job_id WHERE j.task_id = ?
+      ORDER BY u.run_id, u.output_tokens DESC, u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens DESC, u.model`).all(taskId) as UsageRow[];
   }
 
   // messages

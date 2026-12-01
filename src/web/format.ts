@@ -110,3 +110,55 @@ export function excerpt(md: string, n: number): string {
 }
 
 export const sha7 = (sha: string | null | undefined): string => (sha ? sha.slice(0, 7) : "");
+
+// ---------------------------------------------------------------- token accounting
+
+/** Sum of the four token counters (the display total includes cache tokens). */
+export const tokenTotal = (c: { input: number; output: number; cacheRead: number; cacheCreation: number } | undefined): number =>
+  c ? c.input + c.output + c.cacheRead + c.cacheCreation : 0;
+
+/** Compact token count: "950", "12.3K", "123K", "1.2M", "4.5B". */
+export function formatTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n < 1000) return String(Math.round(n));
+  const units = ["K", "M", "B", "T"];
+  let v = n;
+  for (let i = 0; i < units.length; i++) {
+    v /= 1000;
+    const r = v < 100 ? Math.round(v * 10) / 10 : Math.round(v);
+    if (r < 1000 || i === units.length - 1) return `${r}${units[i]}`;
+  }
+  return String(n);
+}
+
+/** Full count with thousands separators, e.g. "1,234,567". */
+export const formatTokensFull = (n: number): string => Math.max(0, Math.round(n)).toLocaleString("en-US");
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** Local `YYYY-MM-DD` for a Date. */
+export function localDay(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+/** Parse a `YYYY-MM-DD` as a local date (noon, so DST shifts never change the day). */
+export function parseDay(day: string): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12) : null;
+}
+/** `n` consecutive local days ending at `end` (inclusive), oldest first. */
+export function lastDays(n: number, end: Date): string[] {
+  const out: string[] = [];
+  for (let i = n - 1; i >= 0; i--) out.push(localDay(new Date(end.getFullYear(), end.getMonth(), end.getDate() - i, 12)));
+  return out;
+}
+/** "Dec 1" for a local `YYYY-MM-DD`. */
+export function dayLabel(day: string): string {
+  const d = parseDay(day);
+  return d ? `${MONTHS[d.getMonth()]} ${d.getDate()}` : day;
+}
+/** "Tue, Dec 1" for a local `YYYY-MM-DD`. */
+export function dayLabelLong(day: string): string {
+  const d = parseDay(day);
+  return d ? `${WEEKDAYS[d.getDay()]}, ${MONTHS[d.getMonth()]} ${d.getDate()}` : day;
+}
