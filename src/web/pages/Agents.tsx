@@ -4,6 +4,7 @@ import { isStarting, Skeleton, StartingNote } from "../components/PageState";
 import { PageTitle } from "../components/PageTitle";
 import { RoleAvatar } from "../components/RoleAvatar";
 import { StatusPill } from "../components/StatusPill";
+import { TokenUsageSection } from "../components/TokenUsage";
 import { agoText, formatClock, waitReasonText } from "../format";
 import { ROLES } from "../roles";
 import { useShell } from "../shell/ShellContext";
@@ -39,6 +40,7 @@ export function Agents() {
         </div>
       )}
       <UsageMeters heading="Claude usage" headingLevel="h2" />
+      <TokenUsageSection />
       {!a && !activity.error ? (
         <div aria-busy="true"><p role="status" className="visually-hidden">Loading Agents…</p><Skeleton blocks={2} /></div>
       ) : (

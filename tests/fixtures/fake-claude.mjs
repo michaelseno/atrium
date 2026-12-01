@@ -3,7 +3,7 @@
 // FAKE_CLAUDE_SCRIPT (e2e, see runScript below; it takes precedence when set).
 import { writeFileSync, readFileSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { runScript } from "./fake-claude-script.mjs";
+import { runScript, FAKE_USAGE, FAKE_MODEL_USAGE, MULTI_USAGE, MULTI_MODEL_USAGE } from "./fake-claude-script.mjs";
 
 if (process.argv.includes("--version")) { process.stdout.write("9.9.9 (Fake Claude)\n"); process.exit(0); }
 
@@ -35,7 +35,15 @@ process.stdin.on("end", () => {
   const out = (o) => process.stdout.write(JSON.stringify(o));
   switch (scenario) {
     case "ok":
-      out({ type: "result", is_error: false, result: "hello from fake", usage: { input_tokens: 10, output_tokens: 5 }, modelUsage: { "claude-fake-model": {} } });
+      out({ type: "result", is_error: false, result: "hello from fake", usage: FAKE_USAGE, modelUsage: FAKE_MODEL_USAGE });
+      break;
+    case "ok_multi":
+      // Two models; the second key has the most output tokens, so it is the primary (model_observed).
+      out({ type: "result", is_error: false, result: "hello from fake", usage: MULTI_USAGE, modelUsage: MULTI_MODEL_USAGE });
+      break;
+    case "error_with_usage":
+      // The CLI reports an error result but still bills the tokens.
+      out({ type: "result", is_error: true, result: "something failed", usage: FAKE_USAGE, modelUsage: FAKE_MODEL_USAGE });
       break;
     case "limit_with_reset":
       out({ type: "result", is_error: true, result: "Claude AI usage limit reached|1900000000" });

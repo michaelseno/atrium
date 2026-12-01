@@ -10,6 +10,7 @@ import { PageTitle } from "../components/PageTitle";
 import { StepProgress } from "../components/StepProgress";
 import { SubtaskCard } from "../components/SubtaskCard";
 import { TimelineList } from "../components/TimelineList";
+import { TaskTokensCard } from "../components/TokenUsage";
 import { formatFull, isTerminal, safeUrl, stageStep } from "../format";
 import { errText, useAction } from "../needs";
 import { nowLine } from "../nowline";
@@ -32,14 +33,17 @@ export function TaskDetail() {
   const { id = "" } = useParams();
   const detail = useLive(() => api.getTask(id), [id], { taskId: id });
   const timeline = useLive(() => api.getTimeline(id), [id], { taskId: id });
+  const usage = useLive(() => api.getTaskUsage(id), [id], { taskId: id, debounceMs: 1000 });
   return (
     <PageState res={detail} thing="this task" skeleton={<Skeleton blocks={3} />} notFound={<NotFoundTask />}>
-      {(d) => <DetailView d={d} timeline={timeline} reloadDetail={detail.reload} />}
+      {(d) => <DetailView d={d} timeline={timeline} usage={usage} reloadDetail={detail.reload} />}
     </PageState>
   );
 }
 
-function DetailView({ d, timeline, reloadDetail }: { d: api.TaskDetail; timeline: Live<api.TimelineItem[]>; reloadDetail: () => void }) {
+function DetailView({ d, timeline, usage, reloadDetail }: {
+  d: api.TaskDetail; timeline: Live<api.TimelineItem[]>; usage: Live<api.TaskUsage>; reloadDetail: () => void;
+}) {
   const { task, subtasks, decisions, warnings } = d;
   const shell = useShell();
   const now = useNow();
@@ -54,6 +58,7 @@ function DetailView({ d, timeline, reloadDetail }: { d: api.TaskDetail; timeline
   const timelines: Record<string, api.TimelineItem[]> = timeline.data ? { [task.id]: timeline.data } : {};
   const items = sortNeeds(buildNeedsYou(open, [task], timelines));
   const item = items[0];
+  const runTokens = new Map((usage.data?.runs ?? []).map((r) => [r.runId, r.total]));
   const doneCount = subtasks.filter((s) => s.stage === "done").length;
   const subLabel =
     task.stage === "building" && subtasks.length > 0 ? `subtask ${Math.min(doneCount + 1, subtasks.length)} of ${subtasks.length}`
@@ -128,27 +133,30 @@ function DetailView({ d, timeline, reloadDetail }: { d: api.TaskDetail; timeline
           </div>
           <div className="card">
             <PageState res={timeline} thing="the timeline" skeleton={<Skeleton lines={4} blocks={0} />}>
-              {(list) => <TimelineList items={list} showSystem={showSystem} now={now} />}
+              {(list) => <TimelineList items={list} showSystem={showSystem} now={now} runTokens={runTokens} />}
             </PageState>
           </div>
         </section>
-        <section className="stack subtasks-col" aria-labelledby="subs-h">
-          <h2 id="subs-h">Subtasks</h2>
-          {subtasks.length === 0 ? (
-            <p className="muted">{task.stage === "planning" ? "The architect is splitting the work into subtasks." : "No subtasks."}</p>
-          ) : (
-            <ul aria-label="Subtasks" className="stack" style={{ listStyle: "none", margin: 0, padding: 0 }}>
-              {subtasks.map((s) => {
-                const dec = open.find((x) => x.subtaskId === s.id);
-                return (
-                  <li key={s.id}>
-                    <SubtaskCard subtask={s} taskId={task.id} activity={shell.activity.data} decisionAnchor={dec ? `d-${dec.id}` : undefined} />
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
+        <div className="stack subtasks-col" style={{ gap: 24 }}>
+          <section className="stack" aria-labelledby="subs-h">
+            <h2 id="subs-h">Subtasks</h2>
+            {subtasks.length === 0 ? (
+              <p className="muted">{task.stage === "planning" ? "The architect is splitting the work into subtasks." : "No subtasks."}</p>
+            ) : (
+              <ul aria-label="Subtasks" className="stack" style={{ listStyle: "none", margin: 0, padding: 0 }}>
+                {subtasks.map((s) => {
+                  const dec = open.find((x) => x.subtaskId === s.id);
+                  return (
+                    <li key={s.id}>
+                      <SubtaskCard subtask={s} taskId={task.id} activity={shell.activity.data} decisionAnchor={dec ? `d-${dec.id}` : undefined} />
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+          <TaskTokensCard res={usage} />
+        </div>
       </div>
       {confirm && (
         <ConfirmDialog

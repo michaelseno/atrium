@@ -14,6 +14,7 @@ import type { GhExec } from "../../src/server/context/snapshot";
 import { Engine, agentActivity, checkGuardrails, type EngineOptions } from "../../src/server/engine/scheduler";
 import { SimulatedCrash } from "../../src/server/engine/effects";
 import { MemoryStore } from "../../src/server/context/memory";
+import { taskUsage } from "../../src/server/engine/tokenStats";
 import { resolvePaths } from "../../src/server/config";
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "atrium-sched-")));
@@ -1385,4 +1386,130 @@ describe("Engine: project memory", () => {
     expect(devSec).toContain("Steps: click login"); // owner-authored referenced item
     expect(devSec).not.toContain("SNAPSHOT ISSUE");
   }, 60_000);
+});
+
+// ------------------------------------------------------------------ token accounting (design 2026-12-01 + review addendum 4/5)
+
+describe("token usage recording", () => {
+  const TOKENS = [{ model: "claude-big", input: 3, output: 40, cacheRead: 500, cacheCreation: 60 }, { model: "claude-small", input: 1, output: 2, cacheRead: 0, cacheCreation: 0 }];
+  const withUsage = <T extends RunOutcome>(o: T): T => ({ ...o, modelUsage: TOKENS });
+  const rows = (repo: Repo, runId: string) => repo.db.prepare("SELECT * FROM run_usage WHERE run_id = ? ORDER BY model").all(runId) as Record<string, unknown>[];
+  async function refineOnce(out: (repo: Repo) => RunOutcome | Promise<RunOutcome>, o: { repo?: Repo } = {}) {
+    const repo = o.repo ?? new Repo(openDb(":memory:"));
+    const ctx = setup(happy({ "po/refine": () => out(repo) }), { repo });
+    const { project } = mkProject(repo);
+    const task = await ctx.engine.createTask({ projectId: project.id, title: "Tokens", idea: "i" });
+    await ctx.engine.runUntilIdle();
+    const job = repo.listJobs({ taskId: task.id }).find((j) => j.role === "po")!;
+    return { ...ctx, task, job, run: repo.listRuns(job.id)[0]! };
+  }
+
+  it("an ok run writes one row per model with the run's end time, role and task", async () => {
+    const { repo, task, run } = await refineOnce(() => withUsage(done({ specMarkdown: "# S", readyToLock: false })));
+    expect(run.status).toBe("ok");
+    expect(rows(repo, run.id)).toEqual([
+      { run_id: run.id, model: "claude-big", provider: "claude", occurred_at: run.ended_at, task_id: task.id, role: "po", input_tokens: 3, output_tokens: 40, cache_read_tokens: 500, cache_creation_tokens: 60 },
+      { run_id: run.id, model: "claude-small", provider: "claude", occurred_at: run.ended_at, task_id: task.id, role: "po", input_tokens: 1, output_tokens: 2, cache_read_tokens: 0, cache_creation_tokens: 0 },
+    ]);
+  });
+
+  it("task usage runIds are the runIds the job_started events carry (TaskDetail/timeline join key)", async () => {
+    const { repo, task, run } = await refineOnce(() => withUsage(done({ specMarkdown: "# S", readyToLock: false })));
+    const started = types(repo, task.id).filter((e) => e.type === "job_started").map((e) => JSON.parse(e.payload_json).runId);
+    const usage = taskUsage(repo, task.id);
+    expect(started).toContain(run.id);
+    expect(usage.runs.map((r) => r.runId)).toEqual(expect.arrayContaining(started));
+    expect(usage.runs.find((r) => r.runId === run.id)!.total.output).toBe(42);
+  });
+
+  it("unparseable and runner-error runs still record the tokens they spent", async () => {
+    const a = await refineOnce(() => withUsage({ kind: "ok", text: "no block", raw: "", durationMs: 1 } as RunOutcome));
+    expect(a.run.status).toBe("unparseable");
+    expect(rows(a.repo, a.run.id)).toHaveLength(2);
+    const b = await refineOnce(() => withUsage({ kind: "error", message: "claude reported an error", raw: "" } as RunOutcome));
+    expect(b.run.status).toBe("error");
+    expect(rows(b.repo, b.run.id).map((r) => r.model)).toEqual(["claude-big", "claude-small"]);
+  });
+
+  it("a limit run records nothing", async () => {
+    const { repo, run } = await refineOnce(() => ({ kind: "limit", resetAt: null, raw: "" }));
+    expect(run.status).toBe("limit");
+    expect(rows(repo, run.id)).toEqual([]);
+  });
+
+  it("a superseded (dropped) run records its tokens; the result is still not applied", async () => {
+    const { repo, job, run } = await refineOnce((r) => {
+      const j = r.listJobs({ status: "running" })[0]!;
+      r.updateJob(j.id, { status: "queued", runId: null }); // recovered meanwhile
+      return withUsage(done({ specMarkdown: "# NOT APPLIED", readyToLock: true }));
+    });
+    expect(run.status).toBe("superseded");
+    expect(types(repo, job.task_id!).some((e) => e.type === "stale_result_dropped")).toBe(true);
+    expect(rows(repo, run.id)).toHaveLength(2);
+    expect(repo.getTask(job.task_id!)!.spec_md ?? "").not.toContain("NOT APPLIED");
+  });
+
+  it("usage commits in the run-completion transaction: a rolled-back completion leaves no rows", async () => {
+    const repo = new Repo(openDb(":memory:"));
+    const orig = repo.updateJob.bind(repo);
+    let fail = true;
+    repo.updateJob = ((id: string, p: Parameters<Repo["updateJob"]>[1]) => {
+      if (fail && p.status === "done") { fail = false; throw new Error("disk full"); }
+      return orig(id, p);
+    }) as Repo["updateJob"];
+    const { run } = await refineOnce(() => withUsage(done({ specMarkdown: "# S", readyToLock: false })), { repo });
+    expect(run.status).not.toBe("ok");
+    expect(rows(repo, run.id)).toEqual([]);
+  });
+
+  it("a failing usage write never changes the job/run transition (savepoint rollback, logged)", async () => {
+    const errors: string[] = [];
+    const origErr = console.error;
+    console.error = (...a: unknown[]) => { errors.push(a.join(" ")); };
+    try {
+      // The second row violates the CHECK after the first was inserted: the savepoint must undo the first too.
+      const bad = [{ model: "a-ok", input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, { model: "b-bad", input: -1, output: 1, cacheRead: 0, cacheCreation: 0 }];
+      const { repo, job, run } = await refineOnce(() => ({ ...done({ specMarkdown: "# S", readyToLock: false }), modelUsage: bad }));
+      expect(run.status).toBe("ok");
+      expect(repo.getJob(job.id)!.status).toBe("done");
+      expect(repo.getTask(job.task_id!)!.spec_md).toContain("# S");
+      expect(rows(repo, run.id)).toEqual([]);
+    } finally { console.error = origErr; }
+    expect(errors.some((e) => e.includes("recording token usage"))).toBe(true);
+  });
+
+  it("memory_update jobs record usage (finishMemoryJob path)", async () => {
+    const ctx = setup(happy({
+      "coordinator/memory_update": () => withUsage(done({ memoryEntry: MEMORY_ENTRY })),
+      "po/refine": () => done({ specMarkdown: "# Spec", readyToLock: true }),
+    }, [S1]));
+    const { project } = mkProject(ctx.repo);
+    const task = await ctx.engine.createTask({ projectId: project.id, title: "Mem", idea: "i" });
+    await ctx.engine.runUntilIdle();
+    await ctx.engine.lock(task.id);
+    await ctx.engine.runUntilIdle();
+    const mem = ctx.repo.listJobs({ taskId: task.id }).filter((j) => j.mode === "memory_update");
+    expect(mem.length).toBeGreaterThan(0);
+    const run = ctx.repo.listRuns(mem[0]!.id)[0]!;
+    expect(run.status).toBe("ok");
+    expect(rows(ctx.repo, run.id)).toMatchObject([{ model: "claude-big", role: "coordinator", task_id: task.id }, { model: "claude-small" }]);
+  }, 60_000);
+
+  it("fake CLI ok_multi end to end: rows per model and model_observed = most output", async () => {
+    process.env.FAKE_CLAUDE_SCENARIO = "ok_multi";
+    try {
+      const cli = new ClaudeCliRunner({ bin: FAKE, isolation: "setting-sources", promptDir: path.join(tmp, `prompts${n++}`), passEnv: ["FAKE_CLAUDE_SCENARIO"] });
+      const { repo, engine } = setup(cli);
+      const { project } = mkProject(repo);
+      const task = await engine.createTask({ projectId: project.id, title: "T", idea: "i" });
+      await engine.tick();
+      await until(() => repo.listJobs({ taskId: task.id }).some((j) => j.status !== "running" && j.status !== "queued"));
+      const job = repo.listJobs({ taskId: task.id })[0]!;
+      const run = repo.listRuns(job.id)[0]!;
+      expect(run).toMatchObject({ status: "unparseable", model_observed: "claude-fake-large" }); // "hello from fake" has no result block
+      expect(rows(repo, run.id).map((r) => [r.model, r.output_tokens])).toEqual([["claude-fake-large", 900], ["claude-fake-small", 5]]);
+    } finally {
+      delete process.env.FAKE_CLAUDE_SCENARIO;
+    }
+  }, 30_000);
 });

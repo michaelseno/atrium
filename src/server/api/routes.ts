@@ -27,6 +27,7 @@ import { toProject } from "../projects/registry";
 import { git } from "../git/git";
 import { injectTokenMeta, makeGuard } from "./guard";
 import { HEARTBEAT_MS, registerStream } from "./sse";
+import { taskUsage, usageSummary, usageTrend } from "../engine/tokenStats";
 
 export const LISTEN_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 4317;
@@ -96,6 +97,10 @@ const IdParams = z.object({ id: z.string().min(1).max(100) });
 const MemoryPutBody = z.object({ content: z.string(), baseEtag: z.string().min(1).max(80) }).strict();
 /** POST /api/projects/:id/memory/ack (R5): the owner accepts the current file (the etag they reviewed). */
 const MemoryAckBody = z.object({ etag: z.string().min(1).max(80) }).strict();
+/** Token accounting (design 2026-12-01 §8): windows of 7 or 30 local days. */
+const UsageDays = z.coerce.number().pipe(z.union([z.literal(7), z.literal(30)])).default(7);
+const UsageSummaryQuery = z.object({ days: UsageDays }).strict();
+const UsageTrendQuery = z.object({ days: UsageDays, groupBy: z.enum(["model", "role"]).default("model") }).strict();
 const BRANCH_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._\/-]*$/;
 
 class HttpError extends Error {
@@ -260,6 +265,20 @@ export function buildServer(o: ServerOptions): FastifyInstance {
   });
 
   app.get("/api/agents/activity", async () => engine.agentActivity());
+
+  // ------------------------------------------------------------ token accounting (design 2026-12-01 §8; repo reads only)
+
+  app.get("/api/usage/summary", async (req) => {
+    const q = parse(UsageSummaryQuery, req.query, "query");
+    return usageSummary(repo, q.days, new Date());
+  });
+
+  app.get("/api/usage/trend", async (req) => {
+    const q = parse(UsageTrendQuery, req.query, "query");
+    return usageTrend(repo, q.days, q.groupBy, new Date());
+  });
+
+  app.get("/api/tasks/:id/usage", async (req) => taskUsage(repo, taskId(req.params)));
 
   // ------------------------------------------------------------ project memory + GitHub context (design 2026-11-29 §8)
 

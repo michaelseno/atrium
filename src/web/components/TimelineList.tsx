@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
-import type { TaskEvent, TimelineItem } from "../api";
-import { formatClock, formatDuration, formatFull, sha7, stageLabel, waitReasonText } from "../format";
+import type { TaskEvent, TimelineItem, TokenCounts } from "../api";
+import { formatClock, formatDuration, formatFull, formatTokens, formatTokensFull, sha7, stageLabel, tokenTotal, waitReasonText } from "../format";
 import { modeLabel, roleName } from "../roles";
 import { Icon, type IconName } from "./icons";
 import { Markdown } from "./Markdown";
@@ -97,7 +97,7 @@ function Time({ at }: { at: string }) {
   return <time className="tl-time" dateTime={at} title={formatFull(at)}>{formatClock(at)}</time>;
 }
 
-function JobRow({ row, now }: { row: Extract<Row, { kind: "job" }>; now: number }) {
+function JobRow({ row, now, tokens }: { row: Extract<Row, { kind: "job" }>; now: number; tokens?: TokenCounts }) {
   const sp = row.start ? pay(row.start) : {};
   const ep = row.end ? pay(row.end) : {};
   const role = str(sp.role) || str(ep.role);
@@ -118,6 +118,14 @@ function JobRow({ row, now }: { row: Extract<Row, { kind: "job" }>; now: number 
           {mode && <span className="muted small">{mode}</span>}
           <StatusPill status={status} label={label} />
           {duration && <span className="mono small muted">{duration}</span>}
+          {tokens && tokenTotal(tokens) > 0 && (
+            <span
+              className="mono small muted tk-run"
+              title={`Input ${formatTokensFull(tokens.input)} · Output ${formatTokensFull(tokens.output)} · Cache read ${formatTokensFull(tokens.cacheRead)} · Cache creation ${formatTokensFull(tokens.cacheCreation)}`}
+            >
+              {formatTokens(tokenTotal(tokens))} tokens
+            </span>
+          )}
           <Time at={(row.start ?? row.end)!.createdAt} />
         </div>
         {summary && <p className="small">{summary}</p>}
@@ -128,13 +136,20 @@ function JobRow({ row, now }: { row: Extract<Row, { kind: "job" }>; now: number 
 }
 
 /** Task detail timeline (spec §7.2): job rows, chat-like messages, stage dividers and system rows. */
-export function TimelineList({ items, showSystem, now }: { items: TimelineItem[]; showSystem: boolean; now: number }) {
+export function TimelineList({ items, showSystem, now, runTokens }: {
+  items: TimelineItem[]; showSystem: boolean; now: number;
+  /** Token totals by run id (from the task usage endpoint); shown on job rows whose `runId` matches. */
+  runTokens?: ReadonlyMap<string, TokenCounts>;
+}) {
   const rows = buildRows(items).filter((r) => r.kind !== "system" || !r.hidden || showSystem);
   if (rows.length === 0) return <p className="muted">Nothing has happened yet.</p>;
   return (
     <ol className="timeline" aria-label="Timeline">
       {rows.map((r): ReactNode => {
-        if (r.kind === "job") return <JobRow key={r.key} row={r} now={now} />;
+        if (r.kind === "job") {
+          const runId = r.start ? str(pay(r.start).runId) : "";
+          return <JobRow key={r.key} row={r} now={now} tokens={runId ? runTokens?.get(runId) : undefined} />;
+        }
         if (r.kind === "divider") {
           return (
             <li key={r.key} className="tl-divider" data-kind="stage">

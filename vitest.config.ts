@@ -13,6 +13,8 @@ export default defineConfig({
           environment: "node",
           include: ["tests/server/**/*.test.ts"],
           exclude,
+          // Token-accounting buckets are local-time (design 2026-12-01 addendum 6): pin a DST-observing zone.
+          env: { TZ: "America/New_York" },
         },
       },
       {

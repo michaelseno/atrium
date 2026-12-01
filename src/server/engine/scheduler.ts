@@ -12,7 +12,7 @@
 import type { Repo } from "../db/repo";
 import type { EventBus } from "../events/bus";
 import type { AgentResult, DecisionCard, JobRow, JobSpec, PendingEffectRow, Role, RunnerStateRow, TaskRow } from "../domain/types";
-import type { Runner, RunOutcome } from "../runners/types";
+import type { ModelTokens, Runner, RunOutcome } from "../runners/types";
 import { nextBackoff } from "../runners/limits";
 import { loadAgents, type AgentDef } from "../agents/loader";
 import { parseResult } from "../agents/result";
@@ -306,14 +306,20 @@ export class Engine {
       const cur = this.repo.getJob(job.id);
       return cur?.status === "running" && cur.run_id === runId ? null : "job superseded (recovered or re-run)";
     };
-    const endRun = (p: Parameters<Repo["updateRun"]>[1]) => this.repo.updateRun(runId, {
-      endedAt: this.now().toISOString(), cliVersion,
-      modelObserved: outcome.kind === "ok" ? outcome.modelObserved ?? null : null, ...p,
-    });
+    // Tokens spent by this run (ok and error outcomes; a limit outcome has none).
+    const modelUsage = outcome.kind === "limit" ? undefined : outcome.modelUsage;
+    // Every run-ending path goes through endRun (inside the caller's transaction), so usage commits with the run.
+    const endRun = (p: Parameters<Repo["updateRun"]>[1]) => {
+      this.repo.updateRun(runId, {
+        endedAt: this.now().toISOString(), cliVersion,
+        modelObserved: outcome.kind === "ok" ? outcome.modelObserved ?? null : null, ...p,
+      });
+      if (p.status !== "limit") this.recordUsage(runId, modelUsage);
+    };
 
     if (outcome.kind === "limit") {
       await this.withTaskLock(taskId, async () => {
-        if (stillCurrent()) return this.dropped(job, runId);
+        if (stillCurrent()) return this.dropped(job, runId); // a limit run records no usage
         this.repo.db.transaction(() => {
           const rs = this.repo.getRunnerState(job.runner);
           const until = this.pauseRunner(job.runner, rs?.backoff_level ?? 0, outcome.resetAt);
@@ -336,7 +342,7 @@ export class Engine {
     const usage = outcome.kind === "ok" ? outcome.usage : undefined;
 
     if (job.mode === "memory_update") {
-      await this.finishMemoryJob(job, runId, { runnerError: outcome.kind === "error", raw: outcome.raw, result, usage, endRun, resetRunner, stillCurrent });
+      await this.finishMemoryJob(job, runId, { runnerError: outcome.kind === "error", raw: outcome.raw, result, usage, modelUsage, endRun, resetRunner, stillCurrent });
       return;
     }
 
@@ -350,7 +356,7 @@ export class Engine {
           this.bus.append(taskId, "job_unparseable", { jobId: job.id, role: job.role, error: err });
           resetRunner();
         },
-      }, () => this.dropped(job, runId));
+      }, () => this.dropped(job, runId, modelUsage));
       return;
     }
     const res = result;
@@ -362,12 +368,29 @@ export class Engine {
         this.bus.append(taskId, "job_finished", { jobId: job.id, role: job.role, mode: job.mode, status: res.status, summary: res.summary });
         resetRunner();
       },
-    }, () => this.dropped(job, runId));
+    }, () => this.dropped(job, runId, modelUsage));
   }
 
-  private dropped(job: JobRow, runId: string): void {
-    this.repo.updateRun(runId, { status: "superseded", endedAt: this.now().toISOString() });
+  /** A superseded run: its result is not applied, but tokens it spent are still recorded (owner decision). */
+  private dropped(job: JobRow, runId: string, modelUsage?: ModelTokens[]): void {
+    this.repo.db.transaction(() => {
+      this.repo.updateRun(runId, { status: "superseded", endedAt: this.now().toISOString() });
+      this.recordUsage(runId, modelUsage);
+    })();
     this.bus.append(job.task_id, "stale_result_dropped", { jobId: job.id, runId });
+  }
+
+  /**
+   * Token rows for a run that just ended. Runs in a savepoint inside the caller's transaction: a failure
+   * is logged and rolled back alone, so usage accounting can never change a job/run state transition.
+   */
+  private recordUsage(runId: string, modelUsage: ModelTokens[] | undefined): void {
+    if (!modelUsage?.length) return;
+    try {
+      this.repo.replaceRunUsage(runId, modelUsage);
+    } catch (e) {
+      console.error(`[engine] recording token usage for run ${runId}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /**
@@ -376,13 +399,13 @@ export class Engine {
    * non-`done` result, a fallback line. Never escalates. Then the entry is projected into the file.
    */
   private async finishMemoryJob(job: JobRow, runId: string, o: {
-    runnerError: boolean; raw: string; result: AgentResult | { error: string }; usage: unknown;
+    runnerError: boolean; raw: string; result: AgentResult | { error: string }; usage: unknown; modelUsage?: ModelTokens[];
     endRun: (p: Parameters<Repo["updateRun"]>[1]) => void; resetRunner: () => void; stillCurrent: () => string | null;
   }): Promise<void> {
     const taskId = job.task_id!;
     const task = this.repo.getTask(taskId);
     await this.withTaskLock(taskId, async () => {
-      if (o.stillCurrent() || !task) return this.dropped(job, runId);
+      if (o.stillCurrent() || !task) return this.dropped(job, runId, o.modelUsage);
       const at = this.now().toISOString();
       const usage = o.usage === undefined ? {} : { usage: o.usage };
       this.repo.db.transaction(() => {
