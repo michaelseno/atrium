@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ClaudeCliRunner, parseModelUsage, pickPrimaryModel } from "../../src/server/runners/claudeCli";
+import { ClaudeCliRunner, parseDeniedCommands, parseModelUsage, pickPrimaryModel, redactSecrets } from "../../src/server/runners/claudeCli";
 import type { ModelTokens, RunRequest } from "../../src/server/runners/types";
 // @ts-expect-error untyped .mjs fixture
 import { FAKE_USAGE } from "../fixtures/fake-claude-script.mjs";
@@ -308,6 +308,76 @@ describe("token usage parsing (design 2026-12-01 §3)", () => {
       const o = await run("limit_with_reset");
       expect(o.kind).toBe("limit");
       expect(o).not.toHaveProperty("modelUsage");
+    });
+  });
+});
+
+describe("permission_denials parsing (command-denial loop fix)", () => {
+  it("keeps Bash commands verbatim, in order, deduplicated; ignores other tools", () => {
+    expect(parseDeniedCommands({ permission_denials: [
+      { tool_name: "Bash", tool_input: { command: "python -m pytest -q" } },
+      { tool_name: "Write", tool_input: { file_path: "/x" } },
+      { tool_name: "Bash", tool_input: { command: "ruff check src" } },
+      { tool_name: "Bash", tool_input: { command: "python -m pytest -q" } },
+    ] })).toEqual(["python -m pytest -q", "ruff check src"]);
+  });
+  it("absent or malformed → []", () => {
+    for (const p of [null, "x", {}, { permission_denials: null }, { permission_denials: {} }, { permission_denials: "Bash" },
+      { permission_denials: [null, 1, { tool_name: "Bash" }, { tool_name: "Bash", tool_input: { command: 3 } }, { tool_name: "Bash", tool_input: { command: " " } }] }]) {
+      expect(parseDeniedCommands(p)).toEqual([]);
+    }
+  });
+  it("redacts credentials before the commands are persisted or shown", () => {
+    const secrets = [
+      ["curl -H 'Authorization: Bearer abcDEF123456789xyz' https://api.x", "abcDEF123456789xyz"],
+      ['curl -H "Authorization: token s3cr3tvalue99" x', "s3cr3tvalue99"],
+      ["GITHUB_TOKEN=ghp_AAAAAAAAAAAAAAAAAAAAAAAA gh api user", "ghp_AAAAAAAAAAAAAAAAAAAAAAAA"],
+      ["AWS_SECRET_ACCESS_KEY='wJalrXUtnFEMI/K7MDENG' aws s3 ls", "wJalrXUtnFEMI/K7MDENG"],
+      ["mytool --password hunter2pass --api-key=k-123456789 run", "hunter2pass"],
+      ["mytool --api-key=k-123456789 run", "k-123456789"],
+      ["git clone https://user:pa55word@github.com/o/r.git", "pa55word"],
+      ["export OPENAI=sk-proj-ABCDEFGHIJKLMNOPQRSTUV", "sk-proj-ABCDEFGHIJKLMNOPQRSTUV"],
+      ["echo AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"],
+      ["http GET x 'Cookie: sid=abcdef123456'", "abcdef123456"],
+    ] as const;
+    for (const [cmd, secret] of secrets) {
+      const [out] = parseDeniedCommands({ permission_denials: [{ tool_name: "Bash", tool_input: { command: cmd } }] });
+      expect(out, cmd).not.toContain(secret);
+      expect(out, cmd).toContain("[redacted]");
+    }
+    expect(redactSecrets("python -m pytest tests/unit -q")).toBe("python -m pytest tests/unit -q"); // ordinary commands untouched
+    expect(redactSecrets("uv run --frozen ruff check . --fix")).toBe("uv run --frozen ruff check . --fix");
+  });
+  it("bounds the number and length of commands", () => {
+    const many = Array.from({ length: 50 }, (_, i) => ({ tool_name: "Bash", tool_input: { command: `cmd-${i} ${"x".repeat(1000)}` } }));
+    const out = parseDeniedCommands({ permission_denials: many });
+    expect(out).toHaveLength(20);
+    expect(out.every((c) => c.length === 500)).toBe(true);
+  });
+
+  describe("runner", () => {
+    let d: string;
+    beforeEach(() => { d = mkdtempSync(join(tmpdir(), "atrium-cli-denied-")); });
+    afterEach(() => { rmSync(d, { recursive: true, force: true }); delete process.env.FAKE_CLAUDE_SCENARIO; });
+    const run = (s: string) => {
+      process.env.FAKE_CLAUDE_SCENARIO = s;
+      return new ClaudeCliRunner({ bin: FAKE, isolation: "setting-sources", promptDir: join(d, "p"), passEnv: ["FAKE_CLAUDE_SCENARIO"] })
+        .run({ system: "s", user: "u", cwd: d, allowedTools: [], disallowedTools: [], timeoutMs: 10_000, model: "sonnet" });
+    };
+    it("blocked_denied: ok outcome carries the denied Bash commands and still the usage", async () => {
+      const o = await run("blocked_denied");
+      expect(o).toMatchObject({ kind: "ok", deniedCommands: ["python -m pytest tests/unit -q", "pytest tests/unit -q"] });
+      if (o.kind === "ok") { expect(o.text).toContain("atrium-result"); expect(o.modelUsage?.length).toBe(1); }
+    });
+    it("no permission_denials → no deniedCommands", async () => {
+      expect(await run("ok")).not.toHaveProperty("deniedCommands");
+    });
+    it("malformed permission_denials → no deniedCommands", async () => {
+      expect(await run("denied_malformed")).not.toHaveProperty("deniedCommands");
+      expect(await run("denied_not_array")).not.toHaveProperty("deniedCommands");
+    });
+    it("an is_error result carries its denied commands too", async () => {
+      expect(await run("error_denied")).toMatchObject({ kind: "error", deniedCommands: ["npx vitest"] });
     });
   });
 });
