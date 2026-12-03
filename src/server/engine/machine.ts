@@ -10,6 +10,7 @@ import type {
 } from "../domain/types";
 import type { PipelineDef, Step, TaskStageDef } from "../pipelines/schema";
 import { applicableSteps, newSubtaskRef, nextReadySubtask, validateSubtasks } from "./subtasks";
+import { COMMAND_DENIAL_NOTE } from "../agents/prompt";
 
 export interface SubtaskState {
   id: string; key: string; stage: SubtaskStage; stepIndex: number; loopCount: number; spec: SubtaskSpec;
@@ -27,11 +28,18 @@ export interface TaskState {
 }
 export type JobRef = JobSpec & { id: string };
 
+/**
+ * Shell commands a run tried that the permission layer denied (`denied`, verbatim), and the exact project
+ * commands the role's allowlist permits (`allowed`, loader.projectCommands). Set by the engine on
+ * job_finished / job_unparseable only when `denied` is non-empty.
+ */
+export interface CommandDenials { denied: string[]; allowed: string[] }
+
 export type EngineEvent =
   | { type: "owner_message"; text: string }
   | { type: "owner_locked" }
-  | { type: "job_finished"; job: JobRef; result: AgentResult }
-  | { type: "job_unparseable"; job: JobRef; attempt: number }
+  | { type: "job_finished"; job: JobRef; result: AgentResult; commandDenials?: CommandDenials }
+  | { type: "job_unparseable"; job: JobRef; attempt: number; commandDenials?: CommandDenials }
   | { type: "verification"; subtaskId?: string; passed: boolean; output: string }
   /** `resumeJob` is the `decision.resumeJob` stored when the escalation was raised; the engine passes it back. */
   | { type: "owner_answered"; decisionId: string; answer: string; resumeJob?: JobSpec }
@@ -60,6 +68,9 @@ export interface Transition {
   ensureWorktree?: true;
   writeSpec?: true;
   openPr?: true;
+  /** A subtask step was re-run (or, at the loop cap, escalated) because its shell commands were denied. */
+  /** `loopCount`: the subtask's loop count, or for a task-level step its consecutive denial re-runs. */
+  commandDenied?: CommandDenials & { subtaskId?: string; role: Role; loopCount: number; maxLoops: number; escalated: boolean };
   error?: string;
 }
 
@@ -291,6 +302,97 @@ function rework(
   });
 }
 
+/**
+ * A step ended blocked / unparseable after shell commands were denied. Atrium cannot widen the allowlist,
+ * so asking the coordinator (whose options would include "allow the command") only loops. Instead re-run
+ * the same step with the denied and allowed commands as remediation input (`input.commandDenials`).
+ * Budget, then one engine-written configuration-problem decision (no coordinator run):
+ * - subtask steps (building): each re-run counts toward the subtask's `loopCount` (shared with review
+ *   rework); the decision is raised when it reaches `maxLoops`;
+ * - task-level steps: `input.commandDenials.retries` counts consecutive denial re-runs of that step (the
+ *   job row persists it, so it survives a restart); up to `maxLoops` re-runs, the next denial decides.
+ * Either way the resumed job carries no remediation input, so an owner answer starts a fresh budget.
+ * Returns null when the job is not a pipeline step (answer / coordinator jobs keep their normal handling).
+ */
+function commandDeniedRetry(state: TaskState, job: JobSpec, d: CommandDenials | undefined, p: PipelineDef): Transition | null {
+  if (!d?.denied.length || !isSubtaskStepJob(job, p)) return null;
+  const { commandDenials: previous, ...base } = job.input;
+  const remediation = (extra: Record<string, unknown> = {}): JobSpec =>
+    ({ ...spec(job), input: { ...base, commandDenials: { denied: d.denied, allowed: d.allowed, note: COMMAND_DENIAL_NOTE, ...extra } } });
+  const resumeJob: JobSpec = { ...spec(job), input: base };
+  const maxLoops = p.subtask.maxLoops;
+
+  if (job.subtaskId !== undefined) {
+    if (state.stage !== "building") return null;
+    const cur = checkSubtaskJob(state, job, p);
+    if ("error" in cur) return fail(cur.error);
+    const { sub } = cur;
+    const loopCount = sub.loopCount + 1;
+    const info = { denied: d.denied, allowed: d.allowed, subtaskId: sub.id, role: job.role, loopCount, maxLoops };
+    if (loopCount >= maxLoops) {
+      return merge(none(), {
+        ...resetQuestions(state),
+        subtaskPatches: [{ id: sub.id, patch: { stage: "escalated", loopCount } }],
+        decision: decisionOf("escalation", commandConfigCard(`subtask ${sub.key}`, job.role, d, loopCount), resumeJob),
+        commandDenied: { ...info, escalated: true },
+      });
+    }
+    return merge(none(), {
+      ...resetQuestions(state),
+      subtaskPatches: [{ id: sub.id, patch: { loopCount } }],
+      jobs: [remediation()],
+      commandDenied: { ...info, escalated: false },
+    });
+  }
+
+  const prev = (previous as { retries?: unknown } | undefined)?.retries;
+  const retries = (typeof prev === "number" && Number.isInteger(prev) && prev > 0 ? prev : 0) + 1;
+  const info = { denied: d.denied, allowed: d.allowed, role: job.role, loopCount: retries, maxLoops };
+  if (retries > maxLoops) {
+    return merge(none(), {
+      ...resetQuestions(state),
+      decision: decisionOf("escalation", commandConfigCard(`the ${state.stage} stage`, job.role, d, retries), resumeJob),
+      commandDenied: { ...info, escalated: true },
+    });
+  }
+  return merge(none(), { ...resetQuestions(state), jobs: [remediation({ retries })], commandDenied: { ...info, escalated: false } });
+}
+
+/**
+ * Denials for a job_unparseable event: the run's own, or, when this run was itself a denial re-run (its
+ * input carries `commandDenials`), the previous run's, so the unreadable retry stays on the denial path
+ * and its budget instead of going straight to the coordinator.
+ */
+function unparseableDenials(ev: Extract<EngineEvent, { type: "job_unparseable" }>): CommandDenials | undefined {
+  if (ev.commandDenials?.denied.length) return ev.commandDenials;
+  const prev = ev.job.input.commandDenials as { denied?: unknown; allowed?: unknown } | undefined;
+  const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  const denied = strs(prev?.denied);
+  return denied.length ? { denied, allowed: strs(prev?.allowed) } : undefined;
+}
+
+const list = (xs: string[]) => (xs.length ? xs.map((x) => `\`${x}\``).join(", ") : "none");
+
+/** The loop-cap card for repeated command denials: a project configuration problem, never a permission grant. */
+function commandConfigCard(where: string, role: Role, d: CommandDenials, attempts: number): DecisionCard {
+  return {
+    title: `Fix the project's registered commands for ${where}?`,
+    context: `This is a configuration problem, not a code problem. ${role} in ${where} was stopped ${attempts} times `
+      + `because it ran shell commands outside its allowlist. Denied: ${list(d.denied)}. Allowed (the project's registered `
+      + `test / lint / setup commands): ${list(d.allowed)}. Atrium cannot grant extra commands to a run; the allowlist `
+      + "comes only from the project's registered commands.",
+    options: [
+      { label: "Fix the project commands, then retry",
+        tradeoffs: "Change the registered test / lint / setup commands (`npm run atrium -- project ...` or project settings) "
+          + "so they match how this repository runs its checks, then answer to re-run the step with a fresh loop budget." },
+      { label: "Retry with guidance",
+        tradeoffs: "Re-runs the step unchanged with your answer as guidance (for example, which allowed command to use). "
+          + "Fails again if the agent still needs a command that is not registered." },
+    ],
+    recommendation: "Fix the project commands, then retry: the denials repeat until the registered commands match the repository.",
+  };
+}
+
 /** Subtask finished its last step: mark done and start the next ready one. */
 function completeSubtask(state: TaskState, sub: SubtaskState, p: PipelineDef): Transition {
   const subtasks = state.subtasks.map((s) => (s.id === sub.id ? { ...s, stage: "done" as const } : s));
@@ -437,7 +539,7 @@ function onJobFinished(state: TaskState, ev: Extract<EngineEvent, { type: "job_f
       messages: [{ kind: "question", from: job.role, to: q.to, body: q.text }],
     });
   }
-  if (result.status === "blocked") return escalate(job, result.summary, p);
+  if (result.status === "blocked") return commandDeniedRetry(state, job, ev.commandDenials, p) ?? escalate(job, result.summary, p);
 
   // An answer to an agent question: re-issue the asking job with the answer.
   if (job.mode === "answer") {
@@ -541,6 +643,10 @@ function transitionInner(state: TaskState, event: EngineEvent, p: PipelineDef): 
       if (state.stage === "building" && isSubtaskStepJob(event.job, p)) {
         const cur = checkSubtaskJob(state, event.job, p);
         if ("error" in cur) return fail(cur.error);
+      }
+      {
+        const denied = commandDeniedRetry(state, event.job, unparseableDenials(event), p);
+        if (denied) return denied;
       }
       if (event.attempt < 2) return merge(none(), { jobs: [spec(event.job)] });
       return escalate(event.job, `agent output could not be parsed after ${event.attempt} attempts`, p);

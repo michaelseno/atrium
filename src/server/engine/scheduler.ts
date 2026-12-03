@@ -14,19 +14,20 @@ import type { EventBus } from "../events/bus";
 import type { AgentResult, DecisionCard, JobRow, JobSpec, PendingEffectRow, Role, RunnerStateRow, TaskRow } from "../domain/types";
 import type { ModelTokens, Runner, RunOutcome } from "../runners/types";
 import { nextBackoff } from "../runners/limits";
-import { loadAgents, type AgentDef } from "../agents/loader";
+import { loadAgents, projectCommands, type AgentDef } from "../agents/loader";
 import { parseResult } from "../agents/result";
 import { defaultGh, type GhExec } from "../context/snapshot";
 import { guardedCommit, runVerification } from "../git/worktree";
 import { loadPipeline, type PipelineDef } from "../pipelines/schema";
 import { loadSettings, policyVersion, resolvePaths } from "../config";
-import { transition, type EngineEvent, type Transition } from "./machine";
+import { transition, type CommandDenials, type EngineEvent, type Transition } from "./machine";
 import {
   applyEffects, attemptOf, engineErrorCard, isCrash, jobRef, loadTaskState, stripId,
   type CommitFn, type EffectsCtx, type Feedback, type VerifyFn,
 } from "./effects";
 import { executeSideEffects } from "./sideEffects";
 import { buildRunRequest, type PromptExtras } from "./runRequest";
+import { toProject } from "../projects/registry";
 import { MemoryStore, type MemoryFields } from "../context/memory";
 import { extractReferences, GitHubContext, githubAudience, renderGitHubForPrompt, sanitizeReason, validateRepo, type GhRefItem } from "../context/github";
 import { enqueueMemoryJob, insertAgentEntry, insertEngineEntry, memoryFallback, memoryRoleFor, triggerOf } from "./memoryJobs";
@@ -340,6 +341,8 @@ export class Engine {
       if (outcome.kind === "ok") this.repo.clearRunnerPause(job.runner, pauseGeneration);
     };
     const usage = outcome.kind === "ok" ? outcome.usage : undefined;
+    // Denied shell commands travel with the event; the allowlist itself is never changed by them.
+    const commandDenials = outcome.deniedCommands?.length ? { commandDenials: this.commandDenials(job, def, outcome.deniedCommands) } : {};
 
     if (job.mode === "memory_update") {
       await this.finishMemoryJob(job, runId, { runnerError: outcome.kind === "error", raw: outcome.raw, result, usage, modelUsage, endRun, resetRunner, stillCurrent });
@@ -348,7 +351,7 @@ export class Engine {
 
     if ("error" in result) {
       const err = result.error;
-      await this.dispatchLocked(taskId, { type: "job_unparseable", job: ref, attempt: attemptOf(this.repo, job) }, {
+      await this.dispatchLocked(taskId, { type: "job_unparseable", job: ref, attempt: attemptOf(this.repo, job), ...commandDenials }, {
         guard: stillCurrent,
         inTx: () => {
           endRun({ status: outcome.kind === "error" ? "error" : "unparseable", rawOutput: outcome.raw, ...(usage ? { usage } : {}) });
@@ -360,7 +363,7 @@ export class Engine {
       return;
     }
     const res = result;
-    await this.dispatchLocked(taskId, { type: "job_finished", job: ref, result: res }, {
+    await this.dispatchLocked(taskId, { type: "job_finished", job: ref, result: res, ...commandDenials }, {
       guard: stillCurrent,
       inTx: () => {
         endRun({ status: "ok", rawOutput: outcome.raw, result: res, ...(usage ? { usage } : {}) });
@@ -369,6 +372,17 @@ export class Engine {
         resetRunner();
       },
     }, () => this.dropped(job, runId, modelUsage));
+  }
+
+  /** Denied commands of a run plus the exact project commands the role is allowed (same source as its allowlist). */
+  private commandDenials(job: JobRow, def: AgentDef | undefined, denied: string[]): CommandDenials {
+    let allowed: string[] = [];
+    const task = job.task_id ? this.repo.getTask(job.task_id) : undefined;
+    const project = task ? this.repo.getProject(task.project_id) : undefined;
+    try {
+      if (def && project) allowed = projectCommands(def, toProject(project).settings);
+    } catch { /* unreadable settings: the remediation names no allowed command */ }
+    return { denied, allowed };
   }
 
   /** A superseded run: its result is not applied, but tokens it spent are still recorded (owner decision). */

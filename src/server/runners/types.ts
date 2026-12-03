@@ -21,11 +21,15 @@ export interface ModelTokens {
   cacheCreation: number;
 }
 
+/**
+ * `deniedCommands`: shell commands the run tried that the permission layer refused (verbatim, deduplicated,
+ * in order). Provider-neutral; set only when non-empty.
+ */
 export type RunOutcome =
-  | { kind: "ok"; text: string; raw: string; usage?: object; durationMs: number; modelObserved?: string; modelUsage?: ModelTokens[] }
+  | { kind: "ok"; text: string; raw: string; usage?: object; durationMs: number; modelObserved?: string; modelUsage?: ModelTokens[]; deniedCommands?: string[] }
   | { kind: "limit"; resetAt: Date | null; raw: string }
   /** `modelUsage` is set when the CLI still reported parseable usage (e.g. `is_error: true`): tokens were spent. */
-  | { kind: "error"; message: string; raw: string; modelUsage?: ModelTokens[] };
+  | { kind: "error"; message: string; raw: string; modelUsage?: ModelTokens[]; deniedCommands?: string[] };
 
 export interface Runner {
   id: "claude-cli";

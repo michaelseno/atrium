@@ -84,6 +84,46 @@ export function pickPrimaryModel(rows: readonly ModelTokens[]): string | undefin
     b.output - a.output || rest(b) - rest(a) || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))[0]?.model;
 }
 
+/** Bound on the denied commands kept per run, and on each command's length (they reach prompts and cards). */
+const MAX_DENIED = 20;
+const MAX_DENIED_LEN = 500;
+const R = "[redacted]";
+
+/**
+ * Best-effort removal of credentials from a command line before it is persisted (events, job input,
+ * decision cards) or echoed into a prompt: auth headers, secret-named env assignments and flags,
+ * URL userinfo, and well-known token shapes. Over-redacting is acceptable; leaking is not.
+ */
+export function redactSecrets(s: string): string {
+  return s
+    .replace(/\b(authorization|proxy-authorization|x-api-key|api-key|cookie)(\s*[:=]\s*)("[^"]*"|'[^']*'|(?:(?:bearer|basic|token)\s+)?[^\s"']+)/gi, `$1$2${R}`)
+    .replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, `Bearer ${R}`)
+    .replace(/\b([A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api_?key|access_?key|private_?key|credentials?)[A-Za-z0-9_]*)=("[^"]*"|'[^']*'|\S+)/gi, `$1=${R}`)
+    .replace(/(--?(?:token|password|passwd|secret|api-?key|access-?key|auth)(?:=|\s+))("[^"]*"|'[^']*'|\S+)/gi, `$1${R}`)
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, `$1${R}@`)
+    .replace(/\b(?:gh[pousr]_\w{8,}|github_pat_\w{8,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16})\b/g, R)
+    .replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g, R);
+}
+
+/**
+ * Bash commands the CLI refused in one run, from the result's `permission_denials` array
+ * (`[{ tool_name: "Bash", tool_input: { command } }]`). Other tools and malformed entries are ignored;
+ * duplicates are dropped, order kept, bounded by MAX_DENIED / MAX_DENIED_LEN.
+ */
+export function parseDeniedCommands(parsed: unknown): string[] {
+  if (!isObject(parsed) || !Array.isArray(parsed.permission_denials)) return [];
+  const out: string[] = [];
+  for (const d of parsed.permission_denials) {
+    if (!isObject(d) || d.tool_name !== "Bash" || !isObject(d.tool_input)) continue;
+    const cmd = d.tool_input.command;
+    if (typeof cmd !== "string" || !cmd.trim()) continue;
+    const c = redactSecrets(cmd.trim()).slice(0, MAX_DENIED_LEN); // redact before truncating: a cut must not expose a partial secret's context
+    if (!out.includes(c)) out.push(c);
+    if (out.length >= MAX_DENIED) break;
+  }
+  return out;
+}
+
 /**
  * Runs `claude -p`. Never uses --bare and never forwards ANTHROPIC_API_KEY,
  * either of which would bypass the subscription login (ADR-001).
@@ -217,7 +257,8 @@ export class ClaudeCliRunner implements Runner {
         const text = typeof parsed?.result === "string" ? parsed.result : "";
         // Tokens were spent whenever the CLI reported them, even on an error result (owner decision, §addendum 5).
         const modelUsage = parseModelUsage(parsed, req.model);
-        const withUsage = modelUsage.length ? { modelUsage } : {};
+        const denied = parseDeniedCommands(parsed);
+        const withUsage = { ...(modelUsage.length ? { modelUsage } : {}), ...(denied.length ? { deniedCommands: denied } : {}) };
 
         const failed = code !== 0 || parsed?.is_error === true;
         if (failed) {

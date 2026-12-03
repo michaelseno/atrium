@@ -1513,3 +1513,171 @@ describe("token usage recording", () => {
     }
   }, 30_000);
 });
+
+describe("command denials: auto-retry instead of an owner card (real-run replay)", () => {
+  const DENIED = ["python -m pytest tests/unit -q", "pytest tests/unit -q"];
+  const TOKENS = [{ model: "claude-big", input: 3, output: 40, cacheRead: 500, cacheCreation: 60 }];
+  /** Records each run's allowlist next to the scripted call. */
+  class ToolsRunner extends ScriptedRunner {
+    tools: { role: string; allowed: string[]; disallowed: string[] }[] = [];
+    override run(req: RunRequest): Promise<RunOutcome> {
+      this.tools.push({ role: /Role: (\S+)/.exec(req.user)![1]!, allowed: [...req.allowedTools], disallowed: [...req.disallowedTools] });
+      return super.run(req);
+    }
+  }
+  const blockedDenied = (): RunOutcome => ({ ...ok({ status: "blocked", summary: "pytest is not permitted" }), deniedCommands: DENIED, modelUsage: TOKENS } as RunOutcome);
+
+  async function toBuilding(devOutcome: (k: number) => RunOutcome | undefined) {
+    const runner = new ToolsRunner(happy({ "dev-backend/work": (_c, k) => devOutcome(k) }, [S1]));
+    const ctx = setup(runner);
+    const { project } = mkProject(ctx.repo);
+    const task = await ctx.engine.createTask({ projectId: project.id, title: "Cmd loop", idea: "i" });
+    await ctx.engine.runUntilIdle();
+    await ctx.engine.lock(task.id);
+    await ctx.engine.runUntilIdle();
+    return { ...ctx, runner, task };
+  }
+
+  it("blocked + denials → two silent retries with remediation and the same allowlist, then one config decision", async () => {
+    const { repo, runner, task, engine } = await toBuilding((k) => (k <= 3 ? blockedDenied() : undefined));
+    const calls = runner.calls.map((c) => `${c.role}/${c.mode}`);
+    expect(calls.filter((c) => c === "dev-backend/work")).toHaveLength(3);
+    expect(calls).not.toContain("coordinator/summarize_blocker"); // no coordinator card, no fake "allow" option
+
+    // Allowlist never widens: every dev run got exactly the same rules.
+    const devTools = runner.tools.filter((t) => t.role === "dev-backend");
+    expect(devTools).toHaveLength(3);
+    for (const t of devTools) { expect(t.allowed).toEqual(devTools[0]!.allowed); expect(t.disallowed).toEqual(devTools[0]!.disallowed); }
+    expect(devTools[0]!.allowed).toContain("Bash(true:*)");
+    for (const d of DENIED) expect(devTools[0]!.allowed.join(",")).not.toContain(d);
+
+    // Prompts: exact allowed command always; the retries carry the denied commands and remediation.
+    const devCalls = runner.calls.filter((c) => c.role === "dev-backend");
+    for (const c of devCalls) expect(c.user).toContain("## Allowed project commands");
+    expect(devCalls[0]!.user).not.toContain("## Commands denied in your previous attempt");
+    for (const c of devCalls.slice(1)) {
+      expect(c.user).toContain("## Commands denied in your previous attempt");
+      for (const d of DENIED) expect(c.user).toContain(d);
+    }
+
+    const ev = types(repo, task.id).map((e) => e.type);
+    expect(ev.filter((e) => e === "command_denied_retry")).toHaveLength(2);
+    expect(ev.filter((e) => e === "command_denied_escalated")).toHaveLength(1);
+    const retryEv = JSON.parse(types(repo, task.id).find((e) => e.type === "command_denied_retry")!.payload_json);
+    expect(retryEv).toMatchObject({ role: "dev-backend", denied: DENIED, allowed: ["true"], loopCount: 1, maxLoops: 3 });
+
+    const decisions = repo.listDecisions({ taskId: task.id });
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({ kind: "escalation", status: "open" });
+    const card = JSON.parse(decisions[0]!.card_json);
+    expect(card.context).toMatch(/configuration problem/);
+    expect(card.context).toContain("`true`");
+    const sub = repo.listSubtasks(task.id)[0]!;
+    expect(sub).toMatchObject({ stage: "escalated", loop_count: 3 });
+
+    // Token usage still recorded for every denied run.
+    const devJobs = repo.listJobs({ taskId: task.id }).filter((j) => j.role === "dev-backend");
+    for (const j of devJobs) {
+      const run = repo.listRuns(j.id)[0]!;
+      expect(run.status).toBe("ok");
+      expect(repo.db.prepare("SELECT COUNT(*) AS n FROM run_usage WHERE run_id = ?").get(run.id)).toEqual({ n: 1 });
+    }
+
+    // The owner's answer resumes the step normally with a fresh budget; the 4th run succeeds and the task moves on.
+    expect((await engine.answerDecision(decisions[0]!.id, "Commands fixed, retry")).ok).toBe(true);
+    await engine.runUntilIdle();
+    const devCalls2 = runner.calls.filter((c) => c.role === "dev-backend");
+    expect(devCalls2).toHaveLength(4);
+    expect(devCalls2[3]!.user).toContain("Commands fixed, retry");
+    expect(devCalls2[3]!.user).not.toContain("## Commands denied in your previous attempt");
+    expect(runner.tools.filter((t) => t.role === "dev-backend")[3]!.allowed).toEqual(devTools[0]!.allowed);
+    expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+  });
+
+  it("final_review qa: retry ×3 with the same allowlist, one config decision, answer → proceeds", async () => {
+    const runner = new ToolsRunner(happy({ "qa/final": (_c, k) => (k <= 4 ? blockedDenied() : undefined) }, [S1]));
+    const { repo, engine } = setup(runner);
+    const { project } = mkProject(repo);
+    const task = await engine.createTask({ projectId: project.id, title: "Final loop", idea: "i" });
+    await engine.runUntilIdle();
+    await engine.lock(task.id);
+    await engine.runUntilIdle();
+
+    const calls = runner.calls.map((c) => `${c.role}/${c.mode}`);
+    expect(calls.filter((c) => c === "qa/final")).toHaveLength(4);
+    expect(calls).not.toContain("coordinator/summarize_blocker");
+    const ev = types(repo, task.id);
+    const retries = ev.filter((e) => e.type === "command_denied_retry").map((e) => JSON.parse(e.payload_json));
+    expect(retries.map((r) => r.loopCount)).toEqual([1, 2, 3]);
+    expect(retries[0]).toMatchObject({ stage: "final_review", role: "qa", denied: DENIED, allowed: ["true"] });
+    expect(ev.filter((e) => e.type === "command_denied_escalated")).toHaveLength(1);
+    const open = repo.listDecisions({ taskId: task.id, status: "open" });
+    expect(open).toHaveLength(1);
+    expect(JSON.parse(open[0]!.card_json).context).toMatch(/configuration problem/);
+    expect(repo.getTask(task.id)!.stage).toBe("final_review");
+
+    expect((await engine.answerDecision(open[0]!.id, "fixed")).ok).toBe(true);
+    await engine.runUntilIdle();
+    const qaTools = runner.tools.filter((t) => t.role === "qa").slice(-5); // the 4 denied runs + the resumed one
+    for (const t of qaTools) { expect(t.allowed).toEqual(qaTools[0]!.allowed); expect(t.disallowed).toEqual(qaTools[0]!.disallowed); }
+    expect(runner.calls.filter((c) => c.role === "qa" && c.mode === "final")).toHaveLength(5);
+    expect(repo.getTask(task.id)!.stage).toBe("awaiting_approval");
+  });
+
+  it("restart mid-budget keeps the task-level denial count (it lives in the persisted job input)", async () => {
+    let release!: (o: RunOutcome) => void;
+    const hung = new Promise<RunOutcome>((r) => { release = r; });
+    const s1 = setup(happy({ "qa/final": (_c, k) => (k <= 2 ? blockedDenied() : hung as never) }, [S1]));
+    const { project } = mkProject(s1.repo);
+    const task = await s1.engine.createTask({ projectId: project.id, title: "Restart", idea: "i" });
+    await s1.engine.runUntilIdle();
+    await s1.engine.lock(task.id);
+    void s1.engine.runUntilIdle();
+    await until(() => s1.runner.calls.filter((c) => c.role === "qa" && c.mode === "final").length === 3);
+    const running = s1.repo.listJobs({ taskId: task.id, status: "running" })[0]!;
+    expect(JSON.parse(running.input_json).commandDenials.retries).toBe(2);
+
+    const s2 = setup(happy({ "qa/final": () => blockedDenied() }, [S1]), { repo: s1.repo, dataDir: s1.dataDir });
+    await s2.engine.recover();
+    await s2.engine.runUntilIdle();
+    // One more retry (3 of 3), then the decision: 2 runs after the restart, not a fresh budget of 4.
+    expect(s2.runner.calls.filter((c) => c.role === "qa" && c.mode === "final")).toHaveLength(2);
+    const ev = types(s2.repo, task.id);
+    expect(ev.filter((e) => e.type === "command_denied_retry").map((e) => JSON.parse(e.payload_json).loopCount)).toEqual([1, 2, 3]);
+    expect(ev.filter((e) => e.type === "command_denied_escalated")).toHaveLength(1);
+    expect(s2.repo.listDecisions({ taskId: task.id, status: "open" })).toHaveLength(1);
+    release(done()); // the crashed engine's run returns late: superseded and dropped
+    await until(() => types(s2.repo, task.id).some((e) => e.type === "stale_result_dropped"));
+    expect(s2.repo.listDecisions({ taskId: task.id, status: "open" })).toHaveLength(1);
+  });
+
+  it("blocked WITHOUT denials still goes to coordinator/summarize_blocker", async () => {
+    const { repo, runner, task } = await toBuilding((k) => (k === 1 ? ok({ status: "blocked", summary: "missing code" }) : undefined));
+    expect(runner.calls.map((c) => `${c.role}/${c.mode}`)).toContain("coordinator/summarize_blocker");
+    expect(types(repo, task.id).map((e) => e.type)).not.toContain("command_denied_retry");
+    expect(repo.listDecisions({ taskId: task.id, status: "open" })).toHaveLength(1);
+  });
+
+  it("a real CLI run (fake binary, blocked_denied) is retried without a coordinator job", async () => {
+    process.env.FAKE_CLAUDE_SCENARIO = "blocked_denied";
+    try {
+      const repo = new Repo(openDb(":memory:"));
+      const cli = new ClaudeCliRunner({ bin: FAKE, isolation: "setting-sources", promptDir: path.join(tmp, `pd${n++}`), passEnv: ["FAKE_CLAUDE_SCENARIO"] });
+      const ctx = setup(cli, { repo });
+      const { project } = mkProject(repo);
+      const task = repo.insertTask({ projectId: project.id, title: "T", idea: "i", pipelineId: "sdlc", pipelineVersion: 3 });
+      repo.updateTask(task.id, { stage: "building" });
+      const wt = fs.mkdtempSync(path.join(tmp, "wt-"));
+      repo.updateTask(task.id, { worktreePath: wt });
+      const st = repo.insertSubtask({ taskId: task.id, spec: S1 as never });
+      repo.updateSubtask(st.id, { stage: "in_progress", stepIndex: 0 });
+      repo.insertJob({ taskId: task.id, subtaskId: st.id, role: "dev-backend", mode: "work", input: {}, runner: "claude-cli" });
+      await ctx.engine.tick();
+      await until(() => types(repo, task.id).some((e) => e.type === "command_denied_retry"));
+      const ev = JSON.parse(types(repo, task.id).find((e) => e.type === "command_denied_retry")!.payload_json);
+      expect(ev.denied).toEqual(["python -m pytest tests/unit -q", "pytest tests/unit -q"]);
+      expect(repo.listJobs({ taskId: task.id }).some((j) => j.role === "coordinator")).toBe(false);
+      await ctx.engine.stop();
+    } finally { delete process.env.FAKE_CLAUDE_SCENARIO; }
+  });
+});

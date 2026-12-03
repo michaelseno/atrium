@@ -8,7 +8,7 @@ import path from "node:path";
 import type { Repo } from "../db/repo";
 import type { JobRow } from "../domain/types";
 import type { AgentDef } from "../agents/loader";
-import { resolveTools } from "../agents/loader";
+import { projectCommands, resolveTools } from "../agents/loader";
 import { buildPrompt, type PromptAttachment } from "../agents/prompt";
 import { summarizeSnapshot, type Snapshot } from "../context/snapshot";
 import { toProject } from "../projects/registry";
@@ -117,6 +117,7 @@ export function buildRunRequest(repo: Repo, job: JobRow, def: AgentDef, dataDir?
     job: { ...spec, input }, task, ...(subtask ? { subtask } : {}), snapshotSummary, messages,
     attachments: attachmentsForPrompt(repo, task.id, job.role, messages, resolvePaths(dataDir).attachments),
     projectInstructions: readProjectInstructions(wt, snap?.local.instructions ?? null),
+    allowedCommands: projectCommands(def, project.settings),
     ...(extras ? { projectMemory: extras.projectMemory, github: extras.github } : {}),
   });
   let cwd = task.worktree_path && fs.existsSync(task.worktree_path) ? task.worktree_path : null;

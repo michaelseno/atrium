@@ -79,6 +79,31 @@ process.stdin.on("end", () => {
       pump();
       break;
     }
+    case "blocked_denied": {
+      // Replay of a real run: the agent guessed test commands outside its allowlist and gave up blocked.
+      const result = "Tests could not run.\n\n```atrium-result\n" + JSON.stringify({
+        status: "blocked", summary: "pytest is not permitted", artifacts: [], findings: [], confidence: "low",
+      }) + "\n```";
+      out({ type: "result", is_error: false, result, usage: FAKE_USAGE, modelUsage: FAKE_MODEL_USAGE,
+        permission_denials: [
+          { tool_name: "Bash", tool_use_id: "toolu_1", tool_input: { command: "python -m pytest tests/unit -q", description: "Run unit tests" } },
+          { tool_name: "Bash", tool_use_id: "toolu_2", tool_input: { command: "pytest tests/unit -q" } },
+          { tool_name: "Bash", tool_use_id: "toolu_3", tool_input: { command: "python -m pytest tests/unit -q" } },
+          { tool_name: "Write", tool_use_id: "toolu_4", tool_input: { file_path: "/etc/x", content: "y" } },
+        ] });
+      break;
+    }
+    case "denied_malformed":
+      out({ type: "result", is_error: false, result: "hello from fake", usage: FAKE_USAGE, modelUsage: FAKE_MODEL_USAGE,
+        permission_denials: [null, 5, { tool_name: "Bash" }, { tool_name: "Bash", tool_input: { command: 42 } },
+          { tool_name: "Bash", tool_input: { command: "  " } }, { tool_name: "Bash", tool_input: "ruff check ." }] });
+      break;
+    case "denied_not_array":
+      out({ type: "result", is_error: false, result: "hello from fake", permission_denials: { tool_name: "Bash" } });
+      break;
+    case "error_denied":
+      out({ type: "result", is_error: true, result: "stopped", permission_denials: [{ tool_name: "Bash", tool_input: { command: "npx vitest" } }] });
+      break;
     case "garbage":
       process.stdout.write("not json at all");
       break;

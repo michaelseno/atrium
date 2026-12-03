@@ -3,6 +3,7 @@ import { loadPipeline, parsePipeline } from "../../src/server/pipelines/schema";
 import { transition, type TaskState, type EngineEvent, type SubtaskState } from "../../src/server/engine/machine";
 import { newSubtaskRef } from "../../src/server/engine/subtasks";
 import type { AgentResult, JobSpec, SubtaskSpec } from "../../src/server/domain/types";
+import { COMMAND_DENIAL_NOTE } from "../../src/server/agents/prompt";
 
 const p = loadPipeline("sdlc");
 
@@ -627,5 +628,134 @@ describe("R9: replan appends subtasks", () => {
     expect(t).toEqual({ ...empty, jobs: [{ role: "coordinator", mode: "summarize_blocker", input: {
       blockedJob: { role: "architect", mode: "replan", input: { rejection: "dependency cycle: api -> screen -> api" } },
       reason: "persisted subtask graph is invalid: dependency cycle: api -> screen -> api", fromRole: "architect" } }] });
+  });
+});
+
+describe("command denials (blocked by the allowlist → auto-retry, never a fake permission card)", () => {
+  const sub = (over: Partial<SubtaskState> = {}): SubtaskState =>
+    ({ id: "s1", key: "api", stage: "in_progress", stepIndex: 0, loopCount: 0, spec: backend, ...over });
+  const bs = (s: SubtaskState) => st({ stage: "building", subtasks: [s] });
+  const findings = [{ severity: "major" as const, message: "fix x" }];
+  const dev = (input: Record<string, unknown> = {}): JobSpec => ({ role: "dev-backend", mode: "work", subtaskId: "s1", input });
+  const denials = { denied: ["python -m pytest tests/unit -q", "pytest tests/unit -q"], allowed: ["uv run --frozen pytest -q", "uv run --frozen ruff check ."] };
+  const blocked = (job: JobSpec, d = denials): EngineEvent =>
+    ({ type: "job_finished", job: { ...job, id: "j" }, result: res({ status: "blocked", summary: "pytest not permitted" }), commandDenials: d });
+  const remediation = { commandDenials: { ...denials, note: COMMAND_DENIAL_NOTE } };
+
+  it("replay of the real loop: retry, retry, then exactly one configuration-problem decision", () => {
+    // 1st denial: same step re-queued with remediation input, counts toward the loop budget, no coordinator job.
+    const t1 = transition(bs(sub()), blocked(dev({ findings, from: "qa" })), p);
+    expect(t1.decision).toBeUndefined();
+    expect(t1.jobs).toEqual([dev({ findings, from: "qa", ...remediation })]);
+    expect(t1.subtaskPatches).toEqual([{ id: "s1", patch: { loopCount: 1 } }]);
+    expect(t1.commandDenied).toMatchObject({ escalated: false, loopCount: 1, maxLoops: 3, subtaskId: "s1", role: "dev-backend", ...denials });
+
+    // 2nd denial (the retry job carries the remediation input): retried again, remediation replaced, not nested.
+    const t2 = transition(bs(sub({ loopCount: 1 })), blocked(t1.jobs[0]!), p);
+    expect(t2.decision).toBeUndefined();
+    expect(t2.jobs).toEqual([dev({ findings, from: "qa", ...remediation })]);
+    expect(t2.subtaskPatches).toEqual([{ id: "s1", patch: { loopCount: 2 } }]);
+
+    // 3rd denial: budget exhausted → one engine decision, no coordinator job, subtask escalated.
+    const t3 = transition(bs(sub({ loopCount: 2 })), blocked(t2.jobs[0]!), p);
+    expect(t3.jobs).toEqual([]);
+    expect(t3.subtaskPatches).toEqual([{ id: "s1", patch: { stage: "escalated", loopCount: 3 } }]);
+    expect(t3.commandDenied).toMatchObject({ escalated: true, loopCount: 3 });
+    const d = t3.decision!;
+    expect(d.kind).toBe("escalation");
+    expect(d.subtaskId).toBe("s1");
+    expect(d.resumeJob).toEqual(dev({ findings, from: "qa" })); // stale remediation dropped
+    const card = d.card as { title: string; context: string; options: { label: string; tradeoffs: string }[] };
+    expect(card.context).toMatch(/configuration problem/);
+    for (const c of [...denials.denied, ...denials.allowed]) expect(card.context).toContain(c);
+    expect(JSON.stringify(card)).toContain("npm run atrium -- project");
+    for (const o of card.options) expect(o.label).not.toMatch(/\b(allow|grant|permit)\b/i);
+
+    // The owner's answer is handled the normal way: resume the step with a fresh budget.
+    const t4 = transition(st({ stage: "building", subtasks: [sub({ stage: "escalated", loopCount: 3 })], openDecision: true, openDecisionKind: "escalation" }),
+      { type: "owner_answered", decisionId: "d1", answer: "fixed the commands", resumeJob: d.resumeJob }, p);
+    expect(t4.jobs).toEqual([dev({ findings, from: "qa", ownerAnswer: "fixed the commands" })]);
+    expect(t4.subtaskPatches).toEqual([{ id: "s1", patch: { stage: "in_progress", stepIndex: 0, loopCount: 0 } }]);
+  });
+
+  it("denial retries share the budget with review rework", () => {
+    const t = transition(bs(sub({ loopCount: 2 })), blocked(dev()), p);
+    expect(t.decision).toBeDefined();
+    expect(t.jobs).toEqual([]);
+  });
+
+  it("qa (verify step) blocked by denials is retried at its own step", () => {
+    const qa: JobSpec = { role: "qa", mode: "work", subtaskId: "s1", input: {} };
+    const t = transition(bs(sub({ stepIndex: 1 })), blocked(qa), p);
+    expect(t.jobs).toEqual([{ ...qa, input: remediation }]);
+    expect(t.subtaskPatches).toEqual([{ id: "s1", patch: { loopCount: 1 } }]);
+  });
+
+  it("unparseable output with denials → denial retry instead of the plain reissue", () => {
+    const t = transition(bs(sub()), { type: "job_unparseable", job: { ...dev(), id: "j" }, attempt: 2, commandDenials: denials }, p);
+    expect(t.jobs).toEqual([dev(remediation)]);
+    expect(t.commandDenied?.escalated).toBe(false);
+  });
+
+  it("blocked WITHOUT denials → coordinator/summarize_blocker as before", () => {
+    for (const d of [undefined, { denied: [], allowed: ["x"] }]) {
+      const ev: EngineEvent = { type: "job_finished", job: { ...dev(), id: "j" }, result: res({ status: "blocked", summary: "stuck" }),
+        ...(d ? { commandDenials: d } : {}) };
+      const t = transition(bs(sub()), ev, p);
+      expect(t).toEqual({ ...empty, jobs: [{ role: "coordinator", mode: "summarize_blocker", subtaskId: "s1",
+        input: { blockedJob: dev(), reason: "stuck", fromRole: "dev-backend" } }] });
+    }
+  });
+
+  it("task-level step (final_review qa): retry ×3 counted in the job input, then one config decision, answer resumes fresh", () => {
+    const qa: JobSpec = { role: "qa", mode: "final", input: { findings } };
+    const fr = st({ stage: "final_review" });
+    let job = qa;
+    for (const n of [1, 2, 3]) {
+      const t = transition(fr, blocked(job), p);
+      expect(t.decision).toBeUndefined();
+      expect(t.jobs).toEqual([{ ...qa, input: { findings, commandDenials: { ...denials, note: COMMAND_DENIAL_NOTE, retries: n } } }]);
+      expect(t.commandDenied).toMatchObject({ escalated: false, loopCount: n, maxLoops: 3, role: "qa" });
+      expect(t.commandDenied?.subtaskId).toBeUndefined();
+      job = t.jobs[0]!;
+    }
+    const t4 = transition(fr, blocked(job), p);
+    expect(t4.jobs).toEqual([]);
+    expect(t4.commandDenied).toMatchObject({ escalated: true, loopCount: 4 });
+    expect(t4.decision?.kind).toBe("escalation");
+    expect(t4.decision?.resumeJob).toEqual(qa);
+    expect((t4.decision?.card as { context: string }).context).toMatch(/configuration problem.*final_review/);
+    const t5 = transition({ ...fr, openDecision: true, openDecisionKind: "escalation" },
+      { type: "owner_answered", decisionId: "d", answer: "fixed", resumeJob: t4.decision!.resumeJob }, p);
+    expect(t5.jobs).toEqual([{ ...qa, input: { findings, ownerAnswer: "fixed" } }]);
+    // Fresh budget: the resumed job's next denial is retry 1 again.
+    expect(transition(fr, blocked(t5.jobs[0]!), p).commandDenied?.loopCount).toBe(1);
+  });
+
+  it("a malformed persisted retry counter restarts at 1", () => {
+    const qa: JobSpec = { role: "qa", mode: "final", input: { commandDenials: { retries: "9" } } };
+    expect(transition(st({ stage: "final_review" }), blocked(qa), p).commandDenied?.loopCount).toBe(1);
+  });
+
+  it("an unparseable denial re-run (no new denials) stays on the denial path and budget", () => {
+    const qa: JobSpec = { role: "qa", mode: "final", input: { commandDenials: { ...denials, note: COMMAND_DENIAL_NOTE, retries: 1 } } };
+    const t = transition(st({ stage: "final_review" }), { type: "job_unparseable", job: { ...qa, id: "j" }, attempt: 2 }, p);
+    expect(t.jobs).toEqual([{ ...qa, input: { commandDenials: { ...denials, note: COMMAND_DENIAL_NOTE, retries: 2 } } }]);
+    const ts = transition(bs(sub({ loopCount: 1 })), { type: "job_unparseable", job: { ...dev(remediation), id: "j" }, attempt: 2 }, p);
+    expect(ts.jobs).toEqual([dev(remediation)]);
+    expect(ts.subtaskPatches).toEqual([{ id: "s1", patch: { loopCount: 2 } }]);
+  });
+
+  it("coordinator / answer jobs with denials keep their normal handling", () => {
+    const ans: JobSpec = { role: "architect", mode: "answer", input: { askingJob: dev() } };
+    const t = transition(st({ stage: "planning" }), blocked(ans), p);
+    expect(t.commandDenied).toBeUndefined();
+    expect(t.jobs[0]).toMatchObject({ role: "coordinator", mode: "summarize_blocker" });
+  });
+
+  it("a stale blocked-with-denials event is still rejected", () => {
+    const t = transition(bs(sub({ stage: "done" })), blocked(dev()), p);
+    expect(t.error).toMatch(/stale/);
+    expect(t.jobs).toEqual([]);
   });
 });

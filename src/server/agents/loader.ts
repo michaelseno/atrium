@@ -135,6 +135,21 @@ export function assertRuleSafeDataDir(dataDir: string): void {
   }
 }
 
+/**
+ * The exact project command strings a role is allowed to run: its `Bash(project:test|lint|setup)`
+ * placeholders resolved against the project's registered commands, in tool order, deduplicated.
+ * Single source of truth for both the allowlist (resolveTools) and the prompt's command section.
+ */
+export function projectCommands(def: AgentDef, s: ProjectSettings): string[] {
+  const out: string[] = [];
+  for (const t of def.tools) {
+    const key = PLACEHOLDERS[t];
+    const cmd = key ? s.commands[key] : undefined;
+    if (cmd && !out.includes(cmd)) out.push(cmd);
+  }
+  return out;
+}
+
 export function resolveTools(def: AgentDef, s: ProjectSettings, o: { dataDir?: string } & ConfinementCtx = {}): { allowed: string[]; disallowed: string[] } {
   const allowed: string[] = [];
   for (const t of def.tools) {

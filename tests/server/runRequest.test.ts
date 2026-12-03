@@ -7,6 +7,7 @@ import { openDb } from "../../src/server/db/connection";
 import { Repo } from "../../src/server/db/repo";
 import { loadAgents } from "../../src/server/agents/loader";
 import { buildRunRequest, MAX_PROJECT_INSTRUCTIONS, readProjectInstructions } from "../../src/server/engine/runRequest";
+import { ALLOWED_COMMANDS_HEADING, ALLOWED_COMMANDS_NOTE, COMMAND_DENIAL_NOTE } from "../../src/server/agents/prompt";
 
 const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), "../fixtures/agents");
 
@@ -113,5 +114,63 @@ describe("project instructions reach every role (N1)", () => {
     expect(Buffer.byteLength(t)).toBeLessThan(MAX_PROJECT_INSTRUCTIONS + 200);
     expect(readProjectInstructions(null, null)).toBeNull();
     fs.rmSync(wt, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true });
+  });
+});
+
+describe("allowed project commands in the prompt (command-denial loop fix)", () => {
+  function withCommands() {
+    const repo = new Repo(openDb(":memory:"));
+    const projPath = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-rr-"));
+    const project = repo.insertProject({
+      name: "p", path: projPath, githubRepo: null,
+      settings: { commands: { test: "uv run --frozen pytest -q", lint: "uv run --frozen ruff check .", setup: "uv sync --frozen" },
+        deniedPaths: [], defaultBranch: "main" },
+    });
+    const task = repo.insertTask({ projectId: project.id, title: "T", idea: "i", pipelineId: "sdlc", pipelineVersion: 1 });
+    const wt = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-rr-wt-"));
+    repo.updateTask(task.id, { worktreePath: wt });
+    const cleanup = () => { fs.rmSync(wt, { recursive: true, force: true }); fs.rmSync(projPath, { recursive: true, force: true }); };
+    return { repo, task, cleanup };
+  }
+  const agents = loadAgents(REAL_AGENTS);
+  const build = (role: "dev-backend" | "qa" | "architect", input: Record<string, unknown> = {}) => {
+    const { repo, task, cleanup } = withCommands();
+    const job = repo.insertJob({ taskId: task.id, role, mode: "work", input, runner: "claude-cli" });
+    const req = buildRunRequest(repo, job, agents.get(role)!);
+    cleanup();
+    if ("error" in req) throw new Error(req.error);
+    return req;
+  };
+
+  it("dev-backend sees the exact commands its allowlist permits, with the exact-prefix note", () => {
+    const req = build("dev-backend");
+    expect(req.user).toContain(ALLOWED_COMMANDS_HEADING);
+    expect(req.user).toContain(ALLOWED_COMMANDS_NOTE);
+    for (const c of ["uv run --frozen pytest -q", "uv run --frozen ruff check .", "uv sync --frozen"]) {
+      expect(req.user).toContain(`\n${c}`);
+      expect(req.allowedTools).toContain(`Bash(${c}:*)`); // same source as the allowlist
+    }
+  });
+
+  it("qa sees test and lint (its placeholders) only", () => {
+    const req = build("qa");
+    expect(req.user).toContain(ALLOWED_COMMANDS_HEADING);
+    expect(req.user).toContain("uv run --frozen pytest -q");
+    expect(req.user).toContain("uv run --frozen ruff check .");
+    expect(req.user).not.toContain("uv sync --frozen");
+  });
+
+  it("roles without project-command placeholders get no command section", () => {
+    const req = build("architect");
+    expect(req.user).not.toContain(ALLOWED_COMMANDS_HEADING);
+    expect(req.user).not.toContain("uv run --frozen pytest -q");
+  });
+
+  it("a denial retry renders the denied commands and the remediation note, not as raw job input", () => {
+    const req = build("dev-backend", { commandDenials: { denied: ["python -m pytest tests/unit -q"], allowed: ["uv run --frozen pytest -q"], note: "n" } });
+    expect(req.user).toContain("## Commands denied in your previous attempt");
+    expect(req.user).toContain(COMMAND_DENIAL_NOTE);
+    expect(req.user).toContain("python -m pytest tests/unit -q");
+    expect(req.user).not.toContain("## Job input");
   });
 });

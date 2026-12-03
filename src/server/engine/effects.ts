@@ -185,6 +185,14 @@ export function applyEffects(t: Transition, ctx: EffectsCtx & ApplyInput): Pendi
     bus.append(taskId, "job_enqueued", { jobId: row.id, role: row.role, mode: row.mode, subtaskId: row.subtask_id });
   }
 
+  if (t.commandDenied) {
+    const c = t.commandDenied;
+    bus.append(taskId, c.escalated ? "command_denied_escalated" : "command_denied_retry", {
+      ...(c.subtaskId ? { subtaskId: c.subtaskId } : {}), stage: task.stage, role: c.role, denied: c.denied, allowed: c.allowed, loopCount: c.loopCount, maxLoops: c.maxLoops,
+      ...(inserted[0] ? { retryJobId: inserted[0].id } : {}),
+    });
+  }
+
   const msgSubtask = "job" in event ? event.job.subtaskId ?? null : null;
   for (const m of t.messages) {
     repo.insertMessage({ taskId, subtaskId: msgSubtask, kind: m.kind, fromRole: m.from, toRole: m.to, body: m.body });
